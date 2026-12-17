@@ -48,7 +48,7 @@ jobs:
         run: curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: cargo build --release --locked --workspace
       - run: sh packaging/linux/package.sh target/release dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: dist/*
@@ -57,7 +57,7 @@ jobs:
 
   macos:
     name: macOS (universal .dmg)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - name: Source
@@ -71,7 +71,7 @@ jobs:
       - run: cargo build --release --locked --workspace --target aarch64-apple-darwin
       - run: cargo build --release --locked --workspace --target x86_64-apple-darwin
       - run: sh packaging/macos/bundle.sh dist target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: |
@@ -108,7 +108,7 @@ jobs:
           WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: ./packaging/windows/package.ps1 -Release target/release -Out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
@@ -127,7 +127,7 @@ jobs:
     steps:
       - name: Source
         run: curl -fsSL "$SOURCE_URL" | tar -xz --strip-components=1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
