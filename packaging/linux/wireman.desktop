@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wireman
+GenericName=VPN Manager
+Comment=Manage and run WireGuard and OpenVPN tunnels
+Exec=wireman %F
+Icon=wireman
+Terminal=false
+Categories=Network;Security;
+Keywords=vpn;wireguard;openvpn;tunnel;
+MimeType=application/x-openvpn-profile;

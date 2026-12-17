@@ -1,0 +1,22 @@
+[Unit]
+Description=Wireman VPN service (WireGuard + OpenVPN)
+Documentation=https://github.com/wireman
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wireman-daemon run --foreground
+Restart=on-failure
+RestartSec=2
+# The service manages interfaces, routes, DNS and nftables.
+StateDirectory=wireman
+StateDirectoryMode=0700
+RuntimeDirectory=wireman
+RuntimeDirectoryMode=0700
+ConfigurationDirectory=wireman
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

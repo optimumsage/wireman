@@ -1,0 +1,45 @@
+[package]
+name = "wireman-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Privileged background service for Wireman (WireGuard + OpenVPN)"
+
+# Dependency budget (each one justified):
+# - wireman-core: shared model / IPC protocol / CIDR math. No importer deps.
+# - defguard_wireguard_rs: cross-platform WireGuard interface management
+#   (Linux kernel/netlink, boringtun userspace, wireguard-nt on Windows).
+# - tokio: single-threaded (current_thread) reactor for IPC, child processes,
+#   timers and signals. No multi-thread scheduler.
+# - serde / serde_json: IPC framing and on-disk storage (JSON only, no toml).
+# - ipnet: network types used by the profile model and route math.
+# - log: logging facade (also used by defguard); we ship a ~60 line logger.
+# - libc (unix): geteuid / if_nametoindex; already pulled in by defguard.
+# - windows-service / windows-sys (windows): SCM integration, named-pipe
+#   security descriptor, elevation check, WFP kill switch.
+[dependencies]
+wireman-core = { path = "../wireman-core", default-features = false }
+defguard_wireguard_rs = "0.12.7"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "process", "sync", "macros", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ipnet = { version = "2", features = ["serde"] }
+log = { version = "0.4", features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_System_Rpc",
+] }
