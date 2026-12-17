@@ -169,11 +169,13 @@ jobs:
           - **Windows:** binaries are signed with the project's self-signed certificate
             (\`wireman-codesign.cer\`), so SmartScreen may warn: choose **More info → Run anyway**.
           - Verify downloads with \`SHA256SUMS\`.
+
+          **Changes:** https://github.com/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME
           NOTES
+          # (--generate-notes is not used: GitHub's notes API fails on SHA-256 repositories.)
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "Wireman $v" \
             --notes-file notes.md \
-            --generate-notes \
             --latest
