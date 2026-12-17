@@ -20,10 +20,13 @@ dev = ["dep:image"]
 linux-desktop = ["iced/x11", "iced/wayland", "iced/linux-theme-detection"]
 
 [dependencies]
-wireman-core = { path = "../wireman-core" }
+wireman-core = { path = "../wireman-core", features = ["update"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "smol"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

@@ -10,5 +10,8 @@ name = "wiremanctl"
 path = "src/main.rs"
 
 [dependencies]
-wireman-core = { path = "../wireman-core" }
+wireman-core = { path = "../wireman-core", features = ["update"] }
 serde_json = "1"
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

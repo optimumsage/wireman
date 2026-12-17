@@ -1,6 +1,12 @@
 # Windows packaging
 
-`wireman-daemon.exe install` (run elevated) copies the executable to
+The release installer is an MSI built from `wireman.wxs` by `package.ps1`
+(WiX Toolset 5). It installs everything to `%ProgramFiles%\Wireman\`, registers
+the `Wireman` service itself, adds a Start-menu shortcut and puts `wiremanctl`
+on the PATH. Upgrades and self-updates replace older versions in place; the
+`UpgradeCode` in `wireman.wxs` must never change.
+
+Without the MSI, `wireman-daemon.exe install` (run elevated) copies the executable to
 `%ProgramFiles%\Wireman\` and registers the `Wireman` service (LocalSystem,
 automatic start, arguments `run`).
 
@@ -29,5 +35,4 @@ automatically) including its TAP/wintun/DCO driver.
 
 ## Not yet supported on Windows
 
-* Kill switch (reported as `kill_switch: false` in capabilities).
 * `daemon.json` / `allow_scripts` (ignored until the file ACL is verified).

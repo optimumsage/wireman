@@ -1,0 +1,179 @@
+# Builds installers for Linux, macOS and Windows when a version tag is pushed,
+# then publishes a GitHub release (not a draft) with every artifact attached.
+#
+#   git tag v0.2.0 && git push origin v0.2.0      # tag must match Cargo.toml
+#
+# Kept lean for a free account: three build jobs plus one small publish job,
+# no caches (tag-scoped caches are never reused), artifacts kept for one day.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The repository uses SHA-256 object hashes, which actions/checkout does not
+  # support, so jobs download the tagged commit as a tarball instead.
+  SOURCE_URL: https://github.com/${{ github.repository }}/archive/${{ github.sha }}.tar.gz
+
+jobs:
+  linux:
+    name: Linux (.deb, .tar.gz)
+    runs-on: ubuntu-24.04
+    # Build on 22.04 so the binaries run on Ubuntu 22.04 and newer.
+    container: ubuntu:22.04
+    timeout-minutes: 40
+    steps:
+      - name: Build tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl build-essential pkg-config libssl-dev dpkg-dev
+      - name: Source
+        run: curl -fsSL "$SOURCE_URL" | tar -xz --strip-components=1
+      - name: Tag matches Cargo.toml
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1; }
+      - name: Rust
+        run: curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo build --release --locked --workspace
+      - run: sh packaging/linux/package.sh target/release dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+          retention-days: 1
+          if-no-files-found: error
+
+  macos:
+    name: macOS (universal .dmg)
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Source
+        run: curl -fsSL "$SOURCE_URL" | tar -xz --strip-components=1
+      - name: Tag matches Cargo.toml
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1; }
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default stable
+      - run: cargo build --release --locked --workspace --target aarch64-apple-darwin
+      - run: cargo build --release --locked --workspace --target x86_64-apple-darwin
+      - run: sh packaging/macos/bundle.sh dist target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    name: Windows (.msi)
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Source
+        run: |
+          Invoke-WebRequest $env:SOURCE_URL -OutFile "$env:RUNNER_TEMP\src.tar.gz"
+          tar -xzf "$env:RUNNER_TEMP\src.tar.gz" --strip-components=1
+      - name: Tag matches Cargo.toml
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { Write-Error "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1 }
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked --workspace
+      - name: WiX 5
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+      - name: Package (signed with the project's self-signed certificate)
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: ./packaging/windows/package.ps1 -Release target/release -Out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.msi
+            dist/*.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Source
+        run: curl -fsSL "$SOURCE_URL" | tar -xz --strip-components=1
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Update manifest
+        run: python3 tools/release/manifest.py "$GITHUB_REF_NAME" dist "$GITHUB_REPOSITORY"
+      - name: Sign manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/minisign.key"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/latest.json -t "wireman ${GITHUB_REF_NAME#v}"
+          rm -f "$RUNNER_TEMP/minisign.key"
+          # The app only accepts pre-hashed signatures from this key.
+          minisign -V -H -p packaging/minisign.pub -m dist/latest.json
+      - name: Checksums
+        run: |
+          cp packaging/windows/wireman-codesign.cer dist/
+          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          cat > notes.md <<NOTES
+          ## Install
+
+          | System | Download |
+          |---|---|
+          | Windows 10/11 (x64) | \`Wireman-$v-windows-x64.msi\` |
+          | macOS 11+ (Apple Silicon and Intel) | \`Wireman-$v-macos-universal.dmg\` |
+          | Ubuntu 22.04+ / Debian 12+ (x64) | \`wireman_${v}_amd64.deb\` |
+
+          Wireman checks for updates itself and installs them after verifying their signature.
+
+          - **macOS:** the app is not notarized. On first launch, right-click Wireman and choose **Open**,
+            or run \`xattr -dr com.apple.quarantine /Applications/Wireman.app\`.
+          - **Windows:** binaries are signed with the project's self-signed certificate
+            (\`wireman-codesign.cer\`), so SmartScreen may warn: choose **More info → Run anyway**.
+          - Verify downloads with \`SHA256SUMS\`.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Wireman $v" \
+            --notes-file notes.md \
+            --generate-notes \
+            --latest

@@ -22,6 +22,15 @@ pub fn steps() -> Vec<Message> {
                 "tab:config" => Message::SetTab(Tab::Configuration),
                 "tab:logs" => Message::SetTab(Tab::Logs),
                 "tab:overview" => Message::SetTab(Tab::Overview),
+                // Pretend a release is available (exercises the banner and settings UI).
+                "fakeupdate" => Message::UpdateChecked(
+                    Ok(Some(wireman_core::update::Update {
+                        version: "9.9.9".into(),
+                        notes_url: wireman_core::update::RELEASES_URL.into(),
+                        asset: None,
+                    })),
+                    false,
+                ),
                 other if other.starts_with("select:") => Message::DevSelectIndex(other[7..].parse().ok()?),
                 _ => return None,
             })

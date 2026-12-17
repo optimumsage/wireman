@@ -54,6 +54,7 @@ COMMANDS:
   logs [<name|id>] [-n N]           Recent log lines (default 100)
   login <name|id> [--user U] [--password-stdin] [--key-password-stdin] [--save]
                                     Give OpenVPN credentials (read from stdin)
+  update --check                    Check for a newer release (install it from the app)
   version                           Show version
   help                              Show this help
 
@@ -105,6 +106,7 @@ pub struct Invocation {
 pub enum Command {
     Help,
     Version,
+    UpdateCheck,
     List,
     Status { json: bool },
     Up(String),
@@ -146,6 +148,7 @@ struct Flag {
 }
 
 const F_JSON: Flag = Flag { long: "--json", short: None, takes_value: false };
+const F_CHECK: Flag = Flag { long: "--check", short: None, takes_value: false };
 const F_SHOW_SECRETS: Flag = Flag { long: "--show-secrets", short: None, takes_value: false };
 const F_ALL: Flag = Flag { long: "--all", short: None, takes_value: false };
 const F_YES: Flag = Flag { long: "--yes", short: Some("-y"), takes_value: false };
@@ -256,6 +259,11 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, CliError> {
     let command = match cmd.as_str() {
         "help" | "-h" | "--help" => Command::Help,
         "version" | "-V" | "--version" => Command::Version,
+        "update" => {
+            let s = scan(tail, &[F_CHECK])?;
+            no_positional(&s.positional)?;
+            Command::UpdateCheck
+        }
         "list" | "ls" => {
             no_positional(&scan(tail, &[])?.positional)?;
             Command::List
@@ -970,6 +978,23 @@ fn cmd_login(
     Ok(())
 }
 
+fn cmd_update_check() -> Result<(), CliError> {
+    use wireman_core::update;
+    match update::check() {
+        Ok(Some(u)) => {
+            println!("Wireman {} is available (you have {}).", u.version, update::CURRENT_VERSION);
+            println!("Release notes: {}", u.notes_url);
+            println!("Install it from the Wireman app, or download it from {}", update::RELEASES_URL);
+            Ok(())
+        }
+        Ok(None) => {
+            println!("Wireman {} is up to date.", update::CURRENT_VERSION);
+            Ok(())
+        }
+        Err(e) => Err(CliError::Failed(format!("could not check for updates: {e}"))),
+    }
+}
+
 fn run(inv: Invocation) -> Result<(), CliError> {
     let socket = inv.socket.as_deref();
     match inv.command {
@@ -981,6 +1006,7 @@ fn run(inv: Invocation) -> Result<(), CliError> {
             println!("wiremanctl {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Command::UpdateCheck => cmd_update_check(),
         Command::List => cmd_list(socket),
         Command::Status { json } => cmd_status(socket, json),
         Command::Up(target) => cmd_up(socket, &target),
@@ -1046,6 +1072,7 @@ mod tests {
         assert_eq!(cmd(&["list"]), Command::List);
         assert_eq!(cmd(&["version"]), Command::Version);
         assert_eq!(cmd(&["--version"]), Command::Version);
+        assert_eq!(cmd(&["update", "--check"]), Command::UpdateCheck);
         assert_eq!(cmd(&["help"]), Command::Help);
         assert_eq!(cmd(&["up", "home"]), Command::Up("home".into()));
         assert_eq!(cmd(&["down", "--all"]), Command::Down(DownTarget::All));

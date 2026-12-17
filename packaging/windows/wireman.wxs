@@ -1,0 +1,66 @@
+<!--
+  Wireman MSI (WiX Toolset v5). Built by packaging/windows/package.ps1:
+    wix build -arch x64 -ext WixToolset.UI.wixext -d Version=X.Y.Z -d Stage=<dir> wireman.wxs
+  The UpgradeCode must never change: it is what lets a newer MSI replace an older one.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Wireman" Manufacturer="optimumsage" Version="$(var.Version)"
+           UpgradeCode="55cf7e2b-240c-457c-8d9b-3936d5ed884f" Scope="perMachine" Compressed="yes">
+    <SummaryInformation Description="Wireman: WireGuard and OpenVPN manager" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Wireman is already installed." Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="WiremanIcon" SourceFile="$(var.Stage)\wireman.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WiremanIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/optimumsage/wireman" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/optimumsage/wireman/issues" />
+
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Stage)\LICENSE.rtf" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Wireman">
+        <Directory Id="ResDir" Name="resources-windows">
+          <Directory Id="BinDir" Name="binaries" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Wireman" Level="1">
+      <!-- App, with an advertised Start-menu shortcut. -->
+      <Component Directory="INSTALLFOLDER">
+        <File Id="WiremanExe" Source="$(var.Stage)\wireman.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Wireman"
+                    Description="Manage WireGuard and OpenVPN tunnels" WorkingDirectory="INSTALLFOLDER"
+                    Icon="WiremanIcon" Advertise="yes" />
+        </File>
+      </Component>
+
+      <!-- Privileged service: same name and arguments as `wireman-daemon install`. -->
+      <Component Directory="INSTALLFOLDER">
+        <File Id="DaemonExe" Source="$(var.Stage)\wireman-daemon.exe" KeyPath="yes" />
+        <ServiceInstall Id="WiremanService" Name="Wireman" DisplayName="Wireman VPN Service"
+                        Description="Manages WireGuard and OpenVPN tunnels for Wireman"
+                        Type="ownProcess" Start="auto" ErrorControl="normal" Arguments="run" Vital="yes" />
+        <ServiceControl Id="WiremanServiceControl" Name="Wireman" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+
+      <!-- CLI, on the system PATH. -->
+      <Component Directory="INSTALLFOLDER">
+        <File Id="CliExe" Source="$(var.Stage)\wiremanctl.exe" KeyPath="yes" />
+        <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" Permanent="no" />
+      </Component>
+
+      <Component Directory="BinDir">
+        <File Id="WgNtDll" Source="$(var.Stage)\resources-windows\binaries\wireguard-amd64.dll" KeyPath="yes" />
+      </Component>
+
+      <Component Directory="INSTALLFOLDER">
+        <File Id="LicenseTxt" Source="$(var.Stage)\LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="NoticesTxt" Source="$(var.Stage)\THIRD_PARTY_NOTICES.txt" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

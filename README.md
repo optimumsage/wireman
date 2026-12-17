@@ -1,5 +1,7 @@
 # Wireman
 
+<img src="assets/icons/png/wireman-256.png" width="96" align="right" alt="Wireman icon">
+
 A fast, lightweight desktop VPN manager for **WireGuard** and **OpenVPN** on
 **macOS, Linux and Windows**, written in Rust.
 
@@ -8,7 +10,37 @@ A fast, lightweight desktop VPN manager for **WireGuard** and **OpenVPN** on
   closed without dropping the VPN.
 - Imports every common format. Defaults suit most users, and every option is there for advanced users.
 - Split tunnelling: chosen **websites and networks bypass the VPN**.
+- **Updates itself.** Checks for new releases, verifies their signature, and installs with one click.
 - **System tray / menu bar icon.** Connect or disconnect any profile, use Disconnect all, open the window or quit, and see the connection state at a glance. Closing the window keeps the tray running; "Start at login" launches straight into the tray.
+
+## Install
+
+Download the installer for your system from the
+[latest release](https://github.com/optimumsage/wireman/releases/latest):
+
+| System | File | Notes |
+|---|---|---|
+| Windows 10/11 (x64) | `Wireman-X.Y.Z-windows-x64.msi` | Installs the app, the service and `wiremanctl`. Signed with the project's self-signed certificate, so SmartScreen may warn: **More info → Run anyway**. A portable zip is also attached. |
+| macOS 11+ (Apple Silicon and Intel) | `Wireman-X.Y.Z-macos-universal.dmg` | Drag Wireman to Applications. The app is not notarized (that needs a paid Apple account), so on first launch right-click it and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/Wireman.app`. |
+| Ubuntu 22.04+, Debian 12+ (x64) | `wireman_X.Y.Z_amd64.deb` | `sudo apt install ./wireman_X.Y.Z_amd64.deb`. The service starts automatically. A tarball is also attached. |
+
+Every release has a `SHA256SUMS` file. The Windows certificate (`wireman-codesign.cer`) is attached
+too, if you want to trust it explicitly.
+
+### Updates
+
+Wireman checks for a new release at startup and once a day (turn it off in **Settings → Updates**,
+or check by hand there). When one is available, a banner offers **Update now**:
+
+1. The app downloads `latest.json` from the latest release and checks its **minisign (Ed25519)
+   signature** against the public key built into the app (`packaging/minisign.pub`).
+2. It downloads the installer and checks its **SHA-256** against the signed manifest.
+3. It runs the platform installer with the usual admin prompt (UAC, macOS password, polkit),
+   and restarts into the new version.
+
+A tampered or unsigned file is refused, even if the download host is compromised. Portable and
+tarball installs get a **Download** button instead. `wiremanctl update --check` reports whether
+a newer version exists.
 
 ## Features
 
@@ -59,7 +91,7 @@ Measured with release builds. The GUI and app bundle figures are from an Apple M
 
 | | Wireman |
 |---|---|
-| macOS app bundle (GUI + service + CLI) | 7.3 MB (3.9 MB zipped) |
+| macOS app bundle (GUI + service + CLI, one architecture) | ~8 MB (~4.5 MB zipped) |
 | GUI memory, window open | ~31 MB |
 | GUI memory, tray only (window closed) | ~13 MB |
 | GUI idle CPU | ~0 % |
@@ -79,7 +111,7 @@ cargo build --release
 # binaries: target/release/{wireman,wireman-daemon,wiremanctl}
 ```
 
-Linux build dependencies: `libxkbcommon-dev libwayland-dev libx11-dev`.
+Linux build dependencies: `pkg-config libssl-dev` (the update checker uses the system OpenSSL).
 Runtime dependencies:
 
 - `iproute2` on Linux.
@@ -93,9 +125,32 @@ Optional cargo features for `wireman-gui`:
 
 ### Packaging
 
-- macOS: `packaging/macos/bundle.sh target/release dist` builds `Wireman.app` and a zip.
-- Linux: `packaging/linux/package.sh target/release dist` builds a tarball, and a `.deb` if `dpkg-deb` is installed.
-- Windows: `packaging/windows/package.ps1`. This bundles the wireguard-nt DLL as `resources-windows/binaries/wireguard-amd64.dll`, next to `wireman-daemon.exe`.
+- **macOS:** `packaging/macos/bundle.sh dist <release-dir> [<second-arch-release-dir>]` builds `Wireman.app`, a `.dmg` and a zip. With two release directories it makes a universal binary.
+- **Linux:** `packaging/linux/package.sh target/release dist` builds a tarball, and a `.deb` if `dpkg-deb` is installed.
+- **Windows:** `packaging/windows/package.ps1 -Release target/release -Out dist` builds the MSI (WiX 5, `packaging/windows/wireman.wxs`) and a portable zip. It bundles the wireguard-nt DLL (checksum-pinned) as `resources-windows/binaries/wireguard-amd64.dll`.
+- **Icons:** every icon is generated from one design by `tools/icons/generate.py` (needs `rsvg-convert`; `iconutil` for the `.icns`). The outputs are committed under `assets/icons/`, so normal builds don't need the tool.
+
+### Releasing
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) when a version tag is pushed:
+
+```sh
+# 1. bump `version` in Cargo.toml (workspace.package), commit, push
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow checks that the tag matches `Cargo.toml` and builds the Linux `.deb`/tarball, the
+universal macOS `.dmg`/zip and the Windows `.msi`/zip. It then writes and signs `latest.json`
+and publishes the release with every file attached. It needs three repository secrets:
+
+| Secret | What |
+|---|---|
+| `UPDATE_SIGNING_KEY` | minisign secret key (unencrypted) whose public half is `packaging/minisign.pub` |
+| `WINDOWS_CERT_PFX` | base64 of the code-signing `.pfx` (public certificate: `packaging/windows/wireman-codesign.cer`) |
+| `WINDOWS_CERT_PASSWORD` | the `.pfx` password |
+
+The test workflow (`ci.yml`) runs only on pull requests and when started by hand.
 
 ## Testing
 

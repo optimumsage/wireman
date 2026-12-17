@@ -1,17 +1,40 @@
 #!/bin/sh
-# Build Wireman.app from release binaries.  usage: bundle.sh <release-dir> <out-dir>
+# Build Wireman.app, a .dmg and a .zip from release binaries.
+#   usage: bundle.sh <out-dir> <release-dir> [<release-dir-2>]
+# With two release dirs (e.g. aarch64 + x86_64) the binaries are merged into
+# one universal app with lipo.
 set -eu
-REL=${1:-target/release}
-OUT=${2:-dist}
-VERSION=$(grep -m1 '^version' "$(dirname "$0")/../../Cargo.toml" | cut -d'"' -f2)
+OUT=$1; shift
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+VERSION=$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)
+if [ $# -ge 2 ]; then ARCH=universal; else ARCH=$(uname -m); fi
+mkdir -p "$OUT"
 APP="$OUT/Wireman.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$REL/wireman" "$APP/Contents/MacOS/Wireman"
-cp "$REL/wireman-daemon" "$APP/Contents/MacOS/wireman-daemon"
-cp "$REL/wiremanctl" "$APP/Contents/MacOS/wiremanctl"
-sed "s/@VERSION@/$VERSION/g" "$(dirname "$0")/Info.plist" > "$APP/Contents/Info.plist"
-# Ad-hoc sign so Gatekeeper accepts locally built bundles; CI should use a Developer ID.
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
-(cd "$OUT" && ditto -c -k --keepParent Wireman.app "Wireman-$VERSION-macos-$(uname -m).zip")
-echo "Built $APP"
+for pair in wireman:Wireman wireman-daemon:wireman-daemon wiremanctl:wiremanctl; do
+  src=${pair%%:*}; dst=${pair##*:}
+  if [ $# -ge 2 ]; then
+    lipo -create "$1/$src" "$2/$src" -output "$APP/Contents/MacOS/$dst"
+  else
+    cp "$1/$src" "$APP/Contents/MacOS/$dst"
+  fi
+done
+sed "s/@VERSION@/$VERSION/g" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
+cp "$ROOT/assets/icons/Wireman.icns" "$APP/Contents/Resources/Wireman.icns"
+cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/"
+# Ad-hoc signature (free). Apple Developer ID signing and notarization need a
+# paid account; see README for the first-launch step this implies.
+codesign --force --deep --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+
+BASE="Wireman-$VERSION-macos-$ARCH"
+rm -f "$OUT/$BASE.zip" "$OUT/$BASE.dmg"
+(cd "$OUT" && ditto -c -k --keepParent Wireman.app "$BASE.zip")
+STAGE=$(mktemp -d)
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -quiet -volname "Wireman $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$OUT/$BASE.dmg"
+rm -rf "$STAGE"
+echo "Built $OUT/$BASE.dmg and $OUT/$BASE.zip"

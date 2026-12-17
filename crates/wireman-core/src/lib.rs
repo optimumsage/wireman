@@ -7,6 +7,8 @@ pub mod keys;
 pub mod profile;
 #[cfg(feature = "import")]
 pub mod import;
+#[cfg(feature = "update")]
+pub mod update;
 pub mod wgconf;
 pub mod ovpn;
 

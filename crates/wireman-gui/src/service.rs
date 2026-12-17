@@ -42,6 +42,7 @@ pub fn install() -> Result<(), String> {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }

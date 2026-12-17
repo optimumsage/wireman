@@ -7,6 +7,8 @@
   <key>CFBundleIdentifier</key><string>com.wireman.app</string>
   <key>CFBundleExecutable</key><string>Wireman</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>Wireman</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright (c) optimumsage. PolyForm Noncommercial 1.0.0</string>
   <key>CFBundleShortVersionString</key><string>@VERSION@</string>
   <key>CFBundleVersion</key><string>@VERSION@</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
@@ -17,7 +19,6 @@
     <dict>
       <key>CFBundleTypeName</key><string>VPN configuration</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
-      <key>LSItemContentTypes</key><array><string>public.data</string></array>
       <key>CFBundleTypeExtensions</key><array><string>conf</string><string>ovpn</string></array>
     </dict>
   </array>

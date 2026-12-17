@@ -36,11 +36,13 @@ pub struct Prefs {
     pub last_selected: Option<String>,
     /// Keep running in the system tray / menu bar when the window is closed.
     pub close_to_tray: bool,
+    /// Look for new releases on startup and once a day.
+    pub auto_update: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: ThemePref::System, advanced: false, last_selected: None, close_to_tray: true }
+        Self { theme: ThemePref::System, advanced: false, last_selected: None, close_to_tray: true, auto_update: true }
     }
 }
 

@@ -18,6 +18,8 @@ pub enum Cmd {
     DisconnectAll,
     Open,
     Quit,
+    /// Install the available update.
+    Update,
 }
 
 /// One entry of the tray menu.
@@ -48,7 +50,7 @@ fn chan() -> &'static Chan {
 pub struct Tray {
     icon: TrayIcon,
     /// What the menu currently shows, to rebuild only on change.
-    shown: Option<(Vec<Entry>, bool)>,
+    shown: Option<(Vec<Entry>, bool, Option<String>)>,
 }
 
 impl Tray {
@@ -61,6 +63,7 @@ impl Tray {
             let cmd = match id {
                 "open" => Cmd::Open,
                 "quit" => Cmd::Quit,
+                "update" => Cmd::Update,
                 "disconnect_all" => Cmd::DisconnectAll,
                 other => match other.strip_prefix("toggle:") {
                     Some(p) => Cmd::Toggle(p.to_string()),
@@ -78,9 +81,12 @@ impl Tray {
             }));
         }
 
-        let icon = TrayIconBuilder::new()
-            .with_tooltip("Wireman")
-            .with_icon(icon(false))
+        let builder = TrayIconBuilder::new().with_tooltip("Wireman");
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(icon(false));
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(icon(false));
+        let icon = builder
             .with_menu(Box::new(Menu::new()))
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .build();
@@ -97,12 +103,12 @@ impl Tray {
     }
 
     /// Refresh icon, tooltip and menu if anything changed.
-    pub fn update(&mut self, entries: Vec<Entry>, service_up: bool) {
-        let key = (entries, service_up);
+    pub fn update(&mut self, entries: Vec<Entry>, service_up: bool, update: Option<String>) {
+        let key = (entries, service_up, update);
         if self.shown.as_ref() == Some(&key) {
             return;
         }
-        let (entries, service_up) = &key;
+        let (entries, service_up, update) = &key;
         let connected: Vec<&Entry> = entries.iter().filter(|e| e.connected).collect();
         let any_active = entries.iter().any(|e| e.active);
 
@@ -125,10 +131,16 @@ impl Tray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("disconnect_all", "Disconnect all", any_active, None));
         let _ = menu.append(&MenuItem::with_id("open", "Open Wireman", true, None));
+        if let Some(v) = update {
+            let _ = menu.append(&MenuItem::with_id("update", format!("Update to {v}…"), true, None));
+        }
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
 
         self.icon.set_menu(Some(Box::new(menu)));
+        #[cfg(target_os = "macos")]
+        let _ = self.icon.set_icon_templated(Some(icon(!connected.is_empty())));
+        #[cfg(not(target_os = "macos"))]
         let _ = self.icon.set_icon(Some(icon(!connected.is_empty())));
         let _ = self.icon.set_tooltip(Some(format!("Wireman — {status}")));
         self.shown = Some(key);
@@ -143,29 +155,35 @@ pub fn events() -> impl Stream<Item = Cmd> {
     }
 }
 
+/// Tray icons, pre-rendered from assets/icons (tools/icons/generate.py) as
+/// raw 44x44 RGBA so no image decoder ships in the app. On macOS the menu bar
+/// gets monochrome template images that the system tints for light/dark.
+#[cfg(target_os = "macos")]
+const ICONS: [&[u8]; 2] = [
+    include_bytes!("../../../assets/icons/rgba/tray-template-idle-44.rgba"),
+    include_bytes!("../../../assets/icons/rgba/tray-template-connected-44.rgba"),
+];
+#[cfg(not(target_os = "macos"))]
+const ICONS: [&[u8]; 2] = [
+    include_bytes!("../../../assets/icons/rgba/tray-idle-44.rgba"),
+    include_bytes!("../../../assets/icons/rgba/tray-connected-44.rgba"),
+];
+const ICON_PX: u32 = 44;
+
 fn icon(connected: bool) -> Icon {
-    let (px, n) = icon_rgba(connected);
-    Icon::from_rgba(px, n, n).expect("valid icon")
+    Icon::from_rgba(ICONS[connected as usize].to_vec(), ICON_PX, ICON_PX).expect("valid icon")
 }
 
-fn icon_rgba(connected: bool) -> (Vec<u8>, u32) {
-    use crate::logo::{ACCENT, Badge, MUTED, rgba};
-    const N: u32 = 44;
-    let px = if connected { rgba(N, ACCENT, Badge::Connected) } else { rgba(N, MUTED, Badge::None) };
-    (px, N)
-}
+/// Window / taskbar icon (128x128 RGBA).
+pub const WINDOW_ICON: &[u8] = include_bytes!("../../../assets/icons/rgba/window-128.rgba");
 
-#[cfg(all(test, feature = "dev"))]
+#[cfg(test)]
 mod tests {
     #[test]
-    fn dump_icons() {
-        if let Ok(dir) = std::env::var("WIREMAN_ICON_DIR") {
-            for c in [false, true] {
-                let (px, n) = super::icon_rgba(c);
-                let img = image::RgbaImage::from_raw(n, n, px).unwrap();
-                let img = image::imageops::resize(&img, n * 6, n * 6, image::imageops::FilterType::Nearest);
-                img.save(format!("{dir}/tray-{c}.png")).unwrap();
-            }
+    fn icons_have_expected_size() {
+        for i in super::ICONS {
+            assert_eq!(i.len() as u32, super::ICON_PX * super::ICON_PX * 4);
         }
+        assert_eq!(super::WINDOW_ICON.len(), 128 * 128 * 4);
     }
 }

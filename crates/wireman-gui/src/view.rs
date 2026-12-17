@@ -107,10 +107,16 @@ pub fn view(app: &App, _window: iced::window::Id) -> El<'_> {
 
 fn sidebar(app: &App) -> El<'_> {
     let brand = row![
+        // Same gradient as the app icon (assets/icons); text keeps the binary free of image code.
         container(text("W").size(15).font(BOLD).style(|_: &Theme| text::Style { color: Some(iced::Color::WHITE) }))
             .center(28)
-            .style(|t: &Theme| container::Style {
-                background: Some(c(t).accent.into()),
+            .style(|_: &Theme| container::Style {
+                background: Some(
+                    iced::gradient::Linear::new(iced::Radians(2.356))
+                        .add_stop(0.0, iced::color!(0x6e8bff))
+                        .add_stop(1.0, iced::color!(0x3b4bdb))
+                        .into(),
+                ),
                 border: iced::border::rounded(8),
                 ..Default::default()
             }),
@@ -223,8 +229,49 @@ fn main_area(app: &App) -> El<'_> {
             .style(th::banner(Tone::Warning)),
         );
     }
+    if let Some(b) = update_banner(app) {
+        col = col.push(b);
+    }
     col = col.push(content);
     container(col).padding(24).width(Length::Fill).height(Length::Fill).style(th::page).into()
+}
+
+/// "Update available" banner (also shows download / install progress).
+fn update_banner(app: &App) -> Option<El<'_>> {
+    use crate::updater::State;
+    let (title, detail, action): (String, String, Option<(&str, Message)>) = match &app.update {
+        State::Available(u) => (
+            format!("Wireman {} is available", u.version),
+            format!("You have {}.", wireman_core::update::CURRENT_VERSION),
+            Some((if u.asset.is_some() && crate::updater::can_self_install() { "Update now" } else { "Download" }, Message::StartUpdate)),
+        ),
+        State::Downloading(p) => (
+            "Downloading update…".into(),
+            p.map(|p| format!("{p}%")).unwrap_or_default(),
+            None,
+        ),
+        State::Installing => ("Installing update…".into(), "Confirm the system prompt; Wireman restarts when done.".into(), None),
+        _ => return None,
+    };
+    let notes = match &app.update {
+        State::Available(u) => Some(
+            button(text("Release notes").size(13))
+                .padding([8, 12])
+                .style(th::btn_ghost)
+                .on_press(Message::OpenUrl(u.notes_url.clone())),
+        ),
+        _ => None,
+    };
+    let mut r = row![column![text(title).size(14).font(SEMIBOLD), text(detail).size(12)].spacing(2).width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let Some(n) = notes {
+        r = r.push(n);
+    }
+    if let Some((label, msg)) = action {
+        r = r.push(button(text(label).size(13)).padding([8, 14]).style(th::btn_primary).on_press(msg));
+    }
+    Some(container(r).padding(12).width(Length::Fill).style(th::banner(Tone::Success)).into())
 }
 
 fn empty_state<'a>() -> El<'a> {
@@ -652,11 +699,36 @@ fn settings_page(app: &App) -> El<'_> {
     ]
     .spacing(14);
 
+    let update_status = {
+        use crate::updater::State;
+        match &app.update {
+            State::Idle => String::new(),
+            State::Checking => "Checking…".into(),
+            State::UpToDate => "You have the latest version.".into(),
+            State::Available(u) => format!("Version {} is available.", u.version),
+            State::Downloading(_) | State::Installing => "Updating…".into(),
+            State::Failed(e) => format!("Last check failed: {e}"),
+        }
+    };
+    let checking = matches!(app.update, crate::updater::State::Checking | crate::updater::State::Downloading(_) | crate::updater::State::Installing);
+    let updates = column![
+        column![label("Updates"), muted(format!("Wireman {}", wireman_core::update::CURRENT_VERSION)).size(12)].spacing(2),
+        setting_row("Check for updates automatically", "Looks for a new release at startup and once a day. Updates are signed and verified before installing.", toggler(app.prefs.auto_update).on_toggle(Message::AutoUpdate).size(20).style(th::toggle).into()),
+        row![
+            muted(update_status).size(12).width(Length::Fill),
+            button(text("Check now").size(13)).padding([8, 14]).style(th::btn_secondary).on_press_maybe((!checking).then_some(Message::CheckUpdates)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(14);
+
     let mut col = column![
         heading("Settings"),
         container(general).padding(20).style(th::card),
         container(bypass).padding(20).style(th::card),
         container(appearance).padding(20).style(th::card),
+        container(updates).padding(20).style(th::card),
     ]
     .spacing(14);
 

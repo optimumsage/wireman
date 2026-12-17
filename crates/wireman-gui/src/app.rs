@@ -268,6 +268,7 @@ pub struct App {
     tray: Option<crate::tray::Tray>,
     tray_tried: bool,
     pub autostart: bool,
+    pub update: crate::updater::State,
     #[cfg(feature = "dev")]
     dev_ticks: u32,
 }
@@ -344,6 +345,15 @@ pub enum Message {
     Autostart(bool),
     DismissToast,
 
+    AutoUpdate(bool),
+    CheckUpdates,
+    UpdateTick,
+    UpdateChecked(Result<Option<wireman_core::update::Update>, String>, bool),
+    StartUpdate,
+    UpdateProgress(Option<u8>),
+    UpdateFinished(Result<(), String>),
+    OpenUrl(String),
+
     #[cfg(feature = "dev")]
     DevSelectIndex(usize),
     #[cfg(feature = "dev")]
@@ -397,11 +407,16 @@ impl App {
             tray: None,
             tray_tried: false,
             autostart: crate::autostart::is_enabled(),
+            update: crate::updater::State::Idle,
             #[cfg(feature = "dev")]
             dev_ticks: 0,
         };
         let mut app = app;
         let mut tasks = vec![system::theme().map(Message::SystemTheme), hello()];
+        if app.prefs.auto_update {
+            app.update = crate::updater::State::Checking;
+            tasks.push(crate::updater::check(Duration::from_secs(10), false));
+        }
         if !std::env::args().any(|a| a == "--hidden") {
             tasks.push(app.open_window());
         }
@@ -439,6 +454,9 @@ impl App {
         subs.push(window::close_events().map(Message::WindowClosed));
         if self.toast.is_some() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::DismissToast));
+        }
+        if self.prefs.auto_update {
+            subs.push(iced::time::every(Duration::from_secs(24 * 3600)).map(|_| Message::UpdateTick));
         }
         Subscription::batch(subs)
     }
@@ -501,7 +519,11 @@ impl App {
                 crate::tray::Entry { id: p.id.clone(), name: p.name.clone(), active: st.is_active(), connected: st == TunnelState::Connected }
             })
             .collect();
-        tray.update(entries, matches!(self.daemon, Daemon::Up { .. }));
+        let update = match &self.update {
+            crate::updater::State::Available(u) => Some(u.version.clone()),
+            _ => None,
+        };
+        tray.update(entries, matches!(self.daemon, Daemon::Up { .. }), update);
     }
 
     pub fn open_window(&mut self) -> Task<Message> {
@@ -937,6 +959,10 @@ impl App {
                 }
                 crate::tray::Cmd::Open => return self.open_window(),
                 crate::tray::Cmd::Quit => return iced::exit(),
+                crate::tray::Cmd::Update => {
+                    let open = self.open_window();
+                    return Task::batch([open, self.update_inner(Message::StartUpdate)]);
+                }
             },
             Message::WindowOpened => {}
             Message::WindowClosed(id) => {
@@ -956,6 +982,70 @@ impl App {
                 self.prefs.close_to_tray = v;
                 self.prefs.save();
             }
+            Message::AutoUpdate(v) => {
+                self.prefs.auto_update = v;
+                self.prefs.save();
+            }
+            Message::CheckUpdates => {
+                use crate::updater::State;
+                if !matches!(self.update, State::Checking | State::Downloading(_) | State::Installing) {
+                    self.update = State::Checking;
+                    return crate::updater::check(Duration::ZERO, true);
+                }
+            }
+            Message::UpdateTick => {
+                use crate::updater::State;
+                if matches!(self.update, State::Idle | State::UpToDate | State::Failed(_)) {
+                    self.update = State::Checking;
+                    return crate::updater::check(Duration::ZERO, false);
+                }
+            }
+            Message::UpdateChecked(r, manual) => {
+                use crate::updater::State;
+                self.update = match r {
+                    Ok(Some(u)) => State::Available(u),
+                    Ok(None) => {
+                        if manual {
+                            self.toast("Wireman is up to date", Tone::Success);
+                        }
+                        State::UpToDate
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.toast(format!("Could not check for updates: {e}"), Tone::Danger);
+                            State::Failed(e)
+                        } else {
+                            // Offline etc.: stay quiet and try again at the next check.
+                            State::Idle
+                        }
+                    }
+                };
+            }
+            Message::StartUpdate => {
+                use crate::updater::State;
+                if let State::Available(u) = &self.update {
+                    if u.asset.is_none() || !crate::updater::can_self_install() {
+                        crate::updater::open_url(&u.notes_url);
+                    } else {
+                        let u = u.clone();
+                        self.update = State::Downloading(None);
+                        return crate::updater::install(u, self.window.is_none());
+                    }
+                }
+            }
+            Message::UpdateProgress(p) => {
+                use crate::updater::State;
+                self.update = if p == Some(100) { State::Installing } else { State::Downloading(p) };
+            }
+            Message::UpdateFinished(r) => match r {
+                // The installer (or a relaunch helper) starts the new version.
+                Ok(()) => return iced::exit(),
+                Err(e) => {
+                    self.toast(format!("Update failed: {e}"), Tone::Danger);
+                    self.update = crate::updater::State::Failed(e);
+                }
+            },
+            Message::OpenUrl(u) => crate::updater::open_url(&u),
             Message::Focus(f) => {
                 self.focused = f;
                 if f {

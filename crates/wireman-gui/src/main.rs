@@ -4,13 +4,13 @@
 mod app;
 mod autostart;
 mod bridge;
-mod logo;
 #[cfg(feature = "dev")]
 mod devshot;
 mod prefs;
 mod service;
 mod theme;
 mod tray;
+mod updater;
 mod view;
 
 use iced::{Size, window};
@@ -39,5 +39,5 @@ pub fn window_settings() -> window::Settings {
 }
 
 fn icon() -> Option<window::Icon> {
-    window::icon::from_rgba(logo::rgba(128, logo::ACCENT, logo::Badge::None), 128, 128).ok()
+    window::icon::from_rgba(tray::WINDOW_ICON.to_vec(), 128, 128).ok()
 }
