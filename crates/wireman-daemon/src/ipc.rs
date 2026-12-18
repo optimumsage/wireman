@@ -4,7 +4,9 @@
 //!
 //! Security model: the endpoint is reachable by every local user (socket
 //! mode 0666 / pipe DACL for Authenticated Users) so the unprivileged GUI
-//! can talk to it. No request can make the daemon run code as root:
+//! can talk to it. Each connection's peer is identified (`crate::peer`):
+//! only a trusted caller (console user / administrator) gets key material
+//! or may change profiles and settings. No request can make the daemon run code as root:
 //! scripts in profiles are stripped unless an administrator enabled them in
 //! the root-owned `daemon.json`; OpenVPN passwords are never returned.
 
@@ -63,7 +65,7 @@ async fn write_response<W: AsyncWrite + Unpin>(w: &mut W, resp: &Response) -> st
     w.flush().await
 }
 
-pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(daemon: Arc<Daemon>, stream: S) {
+pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(daemon: Arc<Daemon>, stream: S, peer: crate::peer::Peer) {
     let (r, mut w) = tokio::io::split(stream);
     let Some(_slot) = ConnSlot::acquire() else {
         let msg = format!("too many connections (maximum {MAX_CONNECTIONS})");
@@ -90,8 +92,19 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(daemon: Arc<Dae
         }
         let resp = match serde_json::from_slice::<Request>(&buf) {
             Ok(req) => {
-                log::debug!("request: {}", request_name(&req));
-                daemon.handle(req).await
+                log::debug!("request: {} from {}", request_name(&req), peer.who);
+                if !peer.trusted && crate::peer::requires_trust(&req) {
+                    log::warn!("refused {} from untrusted {}", request_name(&req), peer.who);
+                    Response::Error { message: crate::peer::NOT_ALLOWED.into() }
+                } else {
+                    let mut resp = daemon.handle(req).await;
+                    if !peer.trusted
+                        && let Response::Profile { profile } = &mut resp
+                    {
+                        crate::peer::strip_secrets(profile);
+                    }
+                    resp
+                }
             }
             Err(e) => Response::Error { message: format!("invalid request: {e}") },
         };
@@ -128,6 +141,7 @@ fn request_name(r: &Request) -> &'static str {
 #[cfg(unix)]
 pub struct Server {
     listener: tokio::net::UnixListener,
+    untrusted: bool,
 }
 
 #[cfg(unix)]
@@ -149,14 +163,16 @@ impl Server {
         }
         let listener = tokio::net::UnixListener::bind(p)?;
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o666))?;
-        Ok(Self { listener })
+        Ok(Self { listener, untrusted: false })
     }
 
     pub async fn run(self, daemon: Arc<Daemon>) {
         loop {
             match self.listener.accept().await {
                 Ok((stream, _)) => {
-                    tokio::spawn(serve_connection(daemon.clone(), stream));
+                    let mut peer = crate::peer::unix_peer(&stream);
+                    peer.trusted &= !self.untrusted;
+                    tokio::spawn(serve_connection(daemon.clone(), stream, peer));
                 }
                 Err(e) => {
                     log::error!("accept: {e}");
@@ -164,6 +180,14 @@ impl Server {
                 }
             }
         }
+    }
+}
+
+impl Server {
+    /// Treat every client as untrusted (tests).
+    pub fn untrusted(mut self, yes: bool) -> Self {
+        self.untrusted = yes;
+        self
     }
 }
 
@@ -180,6 +204,7 @@ pub fn cleanup(path: &str) {
 pub struct Server {
     path: String,
     first: tokio::net::windows::named_pipe::NamedPipeServer,
+    untrusted: bool,
 }
 
 #[cfg(windows)]
@@ -238,7 +263,7 @@ fn create_pipe(path: &str, first: bool) -> std::io::Result<tokio::net::windows::
 #[cfg(windows)]
 impl Server {
     pub fn bind(path: &str) -> std::io::Result<Self> {
-        Ok(Self { path: path.to_string(), first: create_pipe(path, true)? })
+        Ok(Self { path: path.to_string(), first: create_pipe(path, true)?, untrusted: false })
     }
 
     pub async fn run(self, daemon: Arc<Daemon>) {
@@ -256,7 +281,9 @@ impl Server {
                 }
             };
             let client = std::mem::replace(&mut server, next);
-            tokio::spawn(serve_connection(daemon.clone(), client));
+            let mut peer = crate::peer::pipe_peer(&client);
+            peer.trusted &= !self.untrusted;
+            tokio::spawn(serve_connection(daemon.clone(), client, peer));
         }
     }
 }

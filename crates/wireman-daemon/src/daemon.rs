@@ -36,6 +36,8 @@ pub struct Options {
     pub foreground: bool,
     /// Never touch the system (tests): behave as if not root.
     pub force_unprivileged: bool,
+    /// Treat every IPC client as untrusted (tests of the access rules).
+    pub force_untrusted_clients: bool,
 }
 
 struct TunnelHandle {
@@ -558,7 +560,7 @@ pub async fn run(opts: Options, shutdown: impl Future<Output = ()>) -> Result<()
         tunnel::cleanup_stale(&paths.runtime_dir).await;
     }
     let daemon = Daemon::new(paths.clone(), admin, privileged, store);
-    let accept = tokio::spawn(server.run(daemon.clone()));
+    let accept = tokio::spawn(server.untrusted(opts.force_untrusted_clients).run(daemon.clone()));
     daemon.auto_connect().await;
 
     tokio::select! {

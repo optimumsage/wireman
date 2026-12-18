@@ -71,7 +71,8 @@ pub enum Daemon {
 
 pub enum Modal {
     Create { name: String, content: text_editor::Content, error: Option<String> },
-    Credentials { id: ProfileId, name: String, user: String, pass: String, save: bool, error: Option<String> },
+    /// `key`: ask for the private-key passphrase instead of username/password.
+    Credentials { id: ProfileId, name: String, key: bool, user: String, pass: String, save: bool, error: Option<String> },
     ConfirmDelete { id: ProfileId, name: String },
 }
 
@@ -266,8 +267,9 @@ pub struct App {
     status_pending: bool,
     status_again: bool,
     pub installing: bool,
-    /// Profiles we already prompted credentials for (avoid re-prompt loops).
-    cred_prompted: Option<ProfileId>,
+    /// Profile we already asked for credentials, and when the answer was
+    /// submitted (then a failed attempt asks again, with the error).
+    cred_prompted: Option<(ProfileId, Option<Instant>)>,
     /// Smoothed throughput per tunnel: (last rx, last tx, at, rx/s, tx/s)
     pub rates: HashMap<ProfileId, (u64, u64, Instant, f64, f64)>,
     /// The main window, when open. With the tray the app keeps running without one.
@@ -447,7 +449,14 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         // Poll fast only while the window is focused and the daemon is up;
         // when closed the GUI process exits entirely (tunnels live in the service).
+        // While a connect / disconnect is under way (from the window or the
+        // tray), poll quickly so the result shows as soon as it happens.
+        let transitional = self.op.is_some()
+            || self.status.values().any(|s| {
+                matches!(s.state, TunnelState::Connecting | TunnelState::Disconnecting | TunnelState::Reconnecting)
+            });
         let period = match (&self.daemon, self.focused && self.window.is_some()) {
+            (Daemon::Up { .. }, _) if transitional => Duration::from_millis(250),
             (Daemon::Up { .. }, true) => Duration::from_secs(1),
             (Daemon::Up { .. }, false) => Duration::from_secs(5),
             _ => Duration::from_secs(3),
@@ -686,7 +695,7 @@ impl App {
                         && let ProfileKind::OpenVpn(o) = &d.original.kind
                             && o.needs_credentials && o.username.is_none() {
                                 self.busy = None;
-                                self.modal = Some(Modal::Credentials { id, name: d.original.name.clone(), user: String::new(), pass: String::new(), save: true, error: None });
+                                self.modal = Some(Modal::Credentials { id, name: d.original.name.clone(), key: false, user: String::new(), pass: String::new(), save: true, error: None });
                                 return Task::none();
                             }
                 self.cred_prompted = None;
@@ -910,18 +919,14 @@ impl App {
                 }
             }
             Message::CredSubmit => {
-                if let Some(Modal::Credentials { id, user, pass, save, .. }) = self.modal.take() {
+                if let Some(Modal::Credentials { id, key, user, pass, save, .. }) = self.modal.take() {
                     self.busy = Some(id.clone());
-                    self.cred_prompted = Some(id.clone());
+                    self.cred_prompted = Some((id.clone(), Some(Instant::now())));
+                    let (username, password, key_password) =
+                        if key { (None, None, Some(pass)) } else { (Some(user), Some(pass), None) };
                     return Task::perform(
                         async move {
-                            bridge::simple(Request::SetCredentials {
-                                id: id.clone(),
-                                username: Some(user),
-                                password: Some(pass),
-                                key_password: None,
-                                save,
-                            })
+                            bridge::simple(Request::SetCredentials { id: id.clone(), username, password, key_password, save })
                             .await?;
                             bridge::simple(Request::Connect { id }).await
                         },
@@ -1106,11 +1111,17 @@ impl App {
             }
             if s.state == TunnelState::NeedsCredentials
                 && self.modal.is_none()
-                && self.cred_prompted.as_deref() != Some(&s.id)
+                && match &self.cred_prompted {
+                    Some((id, None)) => *id != s.id,
+                    // The daemon had time to try what was entered, and it failed.
+                    Some((id, Some(at))) => *id != s.id || (s.error.is_some() && at.elapsed() > Duration::from_millis(1500)),
+                    None => true,
+                }
             {
-                self.cred_prompted = Some(s.id.clone());
+                self.cred_prompted = Some((s.id.clone(), None));
                 let name = self.profiles.iter().find(|p| p.id == s.id).map(|p| p.name.clone()).unwrap_or_default();
-                self.modal = Some(Modal::Credentials { id: s.id.clone(), name, user: String::new(), pass: String::new(), save: true, error: None });
+                let key = s.credential_prompt.as_deref() == Some("Private Key");
+                self.modal = Some(Modal::Credentials { id: s.id.clone(), name, key, user: String::new(), pass: String::new(), save: true, error: s.error.clone() });
                 if self.window.is_none() {
                     open = Some(self.open_window());
                 }
@@ -1123,7 +1134,12 @@ impl App {
         }) {
             self.busy = None;
         }
-        open.unwrap_or_else(Task::none)
+        // Status covers every profile: a mismatch means profiles were added
+        // or removed elsewhere (wiremanctl, another window): reload the list.
+        let changed = self.status.len() != self.profiles.len()
+            || self.profiles.iter().any(|p| !self.status.contains_key(&p.id));
+        let open = open.unwrap_or_else(Task::none);
+        if changed { Task::batch([open, refresh_profiles()]) } else { open }
     }
 
     /// Poll the daemon's status unless a poll is already in flight (then

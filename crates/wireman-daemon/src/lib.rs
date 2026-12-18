@@ -11,6 +11,7 @@ pub mod ipc;
 pub mod logger;
 pub mod ovpn;
 pub mod paths;
+pub mod peer;
 pub mod service;
 pub mod store;
 pub mod tunnel;

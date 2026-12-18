@@ -106,6 +106,9 @@ impl TunnelCtx {
         self.update(|s| {
             s.state = state;
             s.error = error;
+            if state != TunnelState::NeedsCredentials {
+                s.credential_prompt = None;
+            }
             if state != TunnelState::Connected && !matches!(state, TunnelState::NeedsCredentials) {
                 s.connected_since = None;
             }
@@ -936,9 +939,10 @@ async fn ovpn_run_process(
                                 pending = None;
                             } else {
                                 ctx.log(log::Level::Warn, format!("credentials required ({kind})"));
-                                pending = Some(kind);
                                 let err = auth_failed.then(|| "Authentication failed".to_string());
                                 ctx.set_state(TunnelState::NeedsCredentials, err);
+                                ctx.update(|s| s.credential_prompt = Some(kind.clone()));
+                                pending = Some(kind);
                             }
                         }
                         MgmtEvent::PasswordFailed { kind } => {
@@ -946,6 +950,7 @@ async fn ovpn_run_process(
                             if kind == "Private Key" { ctx.creds.key_password = None } else { ctx.creds.password = None }
                             ctx.log(log::Level::Error, format!("authentication failed ({kind})"));
                             ctx.set_state(TunnelState::NeedsCredentials, Some("Authentication failed".into()));
+                            ctx.update(|s| s.credential_prompt = Some(kind.clone()));
                         }
                         MgmtEvent::Fatal(m) => {
                             ctx.log(log::Level::Error, format!("fatal: {m}"));

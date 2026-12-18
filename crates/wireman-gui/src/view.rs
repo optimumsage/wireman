@@ -844,6 +844,21 @@ fn modal(m: &Modal) -> El<'_> {
         ]
         .spacing(12)
         .into(),
+        Modal::Credentials { name, key: true, pass, save, error, .. } => column![
+            heading("Private key passphrase"),
+            muted(format!("“{name}” has an encrypted private key. Enter its passphrase to connect.")),
+            text_input("Passphrase", pass).on_input(Message::CredPass).on_submit(Message::CredSubmit).secure(true).padding(10).size(14).style(th::input),
+            row![toggler(*save).on_toggle(Message::CredSave).style(th::toggle), muted("Remember passphrase")].spacing(8).align_y(Alignment::Center),
+            error_text(error.as_deref()),
+            row![
+                space::horizontal(),
+                button(text("Cancel").size(13)).padding([8, 14]).style(th::btn_secondary).on_press(Message::CloseModal),
+                button(text("Connect").size(13)).padding([8, 16]).style(th::btn_primary).on_press_maybe((!pass.is_empty()).then_some(Message::CredSubmit)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12)
+        .into(),
         Modal::Credentials { name, user, pass, save, error, .. } => column![
             heading("Sign in"),
             muted(format!("“{name}” requires a username and password.")),

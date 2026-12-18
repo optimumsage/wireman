@@ -211,6 +211,16 @@ This sets up a systemd unit, a launchd daemon or a Windows service.
 ## Security model
 
 - The service runs as root or SYSTEM. Local users talk to it over the socket.
+- **Only a trusted caller can read keys or change anything.** The service checks who is on the
+  other end of each connection. Trusted callers:
+  - root / SYSTEM;
+  - macOS: the user logged in at the console, or an `admin` member;
+  - Linux: the user of the active local seat, or a member of `sudo`, `wheel`, `admin` or `wireman`;
+  - Windows: processes in the active console session, or an Administrators member.
+
+  Anyone else (another account over SSH, a background service account) can see the tunnel list
+  and status and connect or disconnect. They get profiles without private keys or credentials,
+  and cannot save, delete, change settings or credentials, or read logs.
 - **No request can run code as root.**
   - OpenVPN configs are sanitized before every connect: `up`/`down`/`*-verify` scripts,
     `plugin`, `script-security`, `management`, `config` includes, `log`/`writepid`/`cd`/`chroot`,

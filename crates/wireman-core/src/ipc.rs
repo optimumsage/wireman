@@ -129,6 +129,10 @@ pub struct TunnelStatus {
     /// Number of bypass routes currently installed.
     pub bypass_routes: usize,
     pub error: Option<String>,
+    /// While `NeedsCredentials`: what OpenVPN asked for (`Auth` for a
+    /// username/password, `Private Key` for the key passphrase).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_prompt: Option<String>,
 }
 
 impl TunnelStatus {
@@ -146,6 +150,7 @@ impl TunnelStatus {
             endpoint: None,
             bypass_routes: 0,
             error: None,
+            credential_prompt: None,
         }
     }
 }
