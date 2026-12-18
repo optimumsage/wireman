@@ -68,6 +68,9 @@ pub struct Daemon {
     /// Serializes disk writes (taken before the state lock is used for a
     /// mutation; the state lock itself is never held during I/O).
     writer: tokio::sync::Mutex<()>,
+    /// Serializes connects, so two clients cannot both pass the
+    /// one-tunnel-at-a-time check.
+    connecting: tokio::sync::Mutex<()>,
     firewall: Arc<tokio::sync::Mutex<Firewall>>,
 }
 
@@ -90,6 +93,7 @@ impl Daemon {
                 openvpn: None,
             }),
             writer: tokio::sync::Mutex::new(()),
+            connecting: tokio::sync::Mutex::new(()),
             firewall,
         })
     }
@@ -239,6 +243,7 @@ impl Daemon {
         if !self.privileged {
             return Err(NO_PRIVILEGES.into());
         }
+        let _one_at_a_time = self.connecting.lock().await;
         let (profile, settings) = {
             let g = self.lock();
             let p = g.store.get(id).cloned().ok_or_else(|| format!("no such profile: {id}"))?;
@@ -323,47 +328,87 @@ impl Daemon {
     }
 
     pub async fn disconnect(&self, id: &str) {
-        let tx = {
-            let g = self.lock();
-            match g.tunnels.get(id) {
-                Some(h) if h.snapshot().state.is_active() => h.tx.clone(),
-                _ => return,
+        self.disconnect_many(&[id.to_string()]).await;
+    }
+
+    /// Stop tunnels concurrently and wait (bounded) until they are down.
+    /// The state flips to `Disconnecting` at once, so status polls show it
+    /// even while a tunnel task is still busy connecting. A tunnel that is
+    /// no longer active but left kill-switch rules (it failed after being
+    /// up) has them lifted here.
+    async fn disconnect_many(&self, ids: &[ProfileId]) {
+        let mut acks = Vec::new();
+        let mut inactive = Vec::new();
+        for id in ids {
+            let tx = {
+                let g = self.lock();
+                match g.tunnels.get(id) {
+                    Some(h) if h.snapshot().state.is_active() => {
+                        if let Ok(mut s) = h.status.lock() {
+                            s.state = TunnelState::Disconnecting;
+                        }
+                        Some(h.tx.clone())
+                    }
+                    _ => None,
+                }
+            };
+            let Some(tx) = tx else {
+                inactive.push(id.clone());
+                continue;
+            };
+            let (ack_tx, ack_rx) = oneshot::channel();
+            // The task answers commands while connecting too; the timeout only
+            // guards against a wedged task with a full queue.
+            match tokio::time::timeout(Duration::from_secs(2), tx.send(TunnelCmd::Stop(ack_tx))).await {
+                Ok(Ok(())) => acks.push((id.clone(), ack_rx)),
+                _ => log::warn!("tunnel {id} did not take the stop request"),
             }
-        };
-        let (ack_tx, ack_rx) = oneshot::channel();
-        if tx.send(TunnelCmd::Stop(ack_tx)).await.is_ok()
-            && tokio::time::timeout(STOP_TIMEOUT, ack_rx).await.is_err()
-        {
-            log::warn!("tunnel {id} did not stop within {}s", STOP_TIMEOUT.as_secs());
+        }
+        if !inactive.is_empty() && self.privileged {
+            let mut fw = self.firewall.lock().await;
+            for id in &inactive {
+                fw.remove(id).await;
+            }
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        for (id, ack) in acks {
+            if tokio::time::timeout_at(deadline, ack).await.is_err() {
+                log::warn!("tunnel {id} did not stop within {}s", STOP_TIMEOUT.as_secs());
+            }
         }
     }
 
     pub async fn disconnect_all(&self) {
         let ids: Vec<ProfileId> = self.lock().tunnels.keys().cloned().collect();
-        for id in ids {
-            self.disconnect(&id).await;
-        }
+        self.disconnect_many(&ids).await;
     }
 
     async fn status(&self) -> Vec<TunnelStatus> {
-        // Refresh stale stats of active tunnels (cached for 500 ms).
+        // Refresh stale stats of connected tunnels (cached for 500 ms), all
+        // at once and bounded: a status poll must stay fast whatever a
+        // tunnel task is doing. Tunnels still connecting have no stats.
         let now = Instant::now();
         let stale: Vec<mpsc::Sender<TunnelCmd>> = {
             let mut g = self.lock();
             g.tunnels
                 .values_mut()
-                .filter(|h| h.snapshot().state.is_active() && h.stats_at.is_none_or(|t| now - t > STATS_CACHE))
+                .filter(|h| h.snapshot().state == TunnelState::Connected && h.stats_at.is_none_or(|t| now - t > STATS_CACHE))
                 .map(|h| {
                     h.stats_at = Some(now);
                     h.tx.clone()
                 })
                 .collect()
         };
+        let mut pending = Vec::with_capacity(stale.len());
         for tx in stale {
             let (a, r) = oneshot::channel();
-            if tx.send(TunnelCmd::Refresh(a)).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(1), r).await;
+            if tx.try_send(TunnelCmd::Refresh(a)).is_ok() {
+                pending.push(r);
             }
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for r in pending {
+            let _ = tokio::time::timeout_at(deadline, r).await;
         }
         let g = self.lock();
         g.store
@@ -508,6 +553,7 @@ pub async fn run(opts: Options, shutdown: impl Future<Output = ()>) -> Result<()
         crate::util::ensure_private_dir(&paths.runtime_dir).map_err(|e| format!("runtime dir: {e}"))?;
         // Crash recovery: remove anything a previous instance left behind.
         Firewall::new(paths.runtime_dir.clone()).clear().await;
+        let _ = tokio::task::spawn_blocking(crate::dns::cleanup_stale).await;
         crate::wg::cleanup_stale().await;
         tunnel::cleanup_stale(&paths.runtime_dir).await;
     }

@@ -185,7 +185,9 @@ impl Store {
         self.profiles.remove(id);
     }
 
-    /// New profile with the given OpenVPN credentials (None clears).
+    /// New profile with the given OpenVPN credentials. Only the fields given
+    /// change (a key passphrase does not erase the username / password and
+    /// vice versa); an empty string clears that field.
     pub fn prepare_credentials(
         &self,
         id: &str,
@@ -197,10 +199,15 @@ impl Store {
         let ProfileKind::OpenVpn(o) = &mut p.kind else {
             return Err("credentials only apply to OpenVPN profiles".into());
         };
-        o.username = username;
-        o.password = password;
-        o.key_password = key_password;
+        for (field, value) in [(&mut o.username, username), (&mut o.password, password), (&mut o.key_password, key_password)] {
+            if let Some(v) = value {
+                *field = (!v.is_empty()).then_some(v);
+            }
+        }
         let data = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
+        if data.len() > MAX_PROFILE_BYTES {
+            return Err("credentials too large".into());
+        }
         let write = Write::Put { path: self.profile_path(id), data };
         Ok(PreparedSave { profile: p, write, creds_dropped: false })
     }
@@ -454,10 +461,17 @@ mod tests {
         st.save(wg2, false).unwrap();
         assert_eq!(st.get(&wg_id).unwrap(), &wg);
 
-        // Credentials can be cleared explicitly.
-        st.set_credentials(&ov_id, Some("bob".into()), None, None).unwrap();
+        // Fields not given are kept (a key passphrase alone must not erase
+        // the login); an empty string clears one explicitly.
+        st.set_credentials(&ov_id, Some("bob".into()), None, Some("kp".into())).unwrap();
+        let ProfileKind::OpenVpn(o) = &st.get(&ov_id).unwrap().kind else { unreachable!() };
+        assert_eq!(o.username.as_deref(), Some("bob"));
+        assert_eq!(o.password.as_deref(), Some("s3cret"));
+        assert_eq!(o.key_password.as_deref(), Some("kp"));
+        st.set_credentials(&ov_id, None, Some(String::new()), None).unwrap();
         let ProfileKind::OpenVpn(o) = &st.get(&ov_id).unwrap().kind else { unreachable!() };
         assert!(o.password.is_none());
+        assert_eq!(o.username.as_deref(), Some("bob"));
 
         st.delete(&wg_id).unwrap();
         assert!(st.delete(&wg_id).is_err());

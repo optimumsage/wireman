@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build Wireman.app, a .dmg and a .zip from release binaries.
-#   usage: bundle.sh <out-dir> <release-dir> [<release-dir-2>]
+#   usage: [OPENVPN_BIN=path] bundle.sh <out-dir> <release-dir> [<release-dir-2>]
 # With two release dirs (e.g. aarch64 + x86_64) the binaries are merged into
-# one universal app with lipo.
+# one universal app with lipo. OPENVPN_BIN (from build-openvpn.sh) is shipped
+# as Contents/MacOS/openvpn; `wireman-daemon install` copies it root-owned.
 set -eu
 OUT=$1; shift
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -21,6 +22,12 @@ for pair in wireman:Wireman wireman-daemon:wireman-daemon wiremanctl:wiremanctl;
     cp "$1/$src" "$APP/Contents/MacOS/$dst"
   fi
 done
+if [ -n "${OPENVPN_BIN:-}" ]; then
+  cp "$OPENVPN_BIN" "$APP/Contents/MacOS/openvpn"
+  chmod 755 "$APP/Contents/MacOS/openvpn"
+else
+  echo "warning: OPENVPN_BIN not set; the app will not include OpenVPN" >&2
+fi
 sed "s/@VERSION@/$VERSION/g" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
 cp "$ROOT/assets/icons/Wireman.icns" "$APP/Contents/Resources/Wireman.icns"
 cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/"

@@ -258,6 +258,13 @@ pub struct App {
     pub toast: Option<(String, Tone, Instant)>,
     pub focused: bool,
     pub busy: Option<ProfileId>,
+    /// Connect (true) / disconnect (false) request in flight for a profile.
+    /// Until the daemon answers, polls that still show the old state are
+    /// overridden, so the UI reacts at once and does not flip back.
+    op: Option<(ProfileId, bool)>,
+    /// A status poll is in flight; `status_again` asks for one more after it.
+    status_pending: bool,
+    status_again: bool,
     pub installing: bool,
     /// Profiles we already prompted credentials for (avoid re-prompt loops).
     cred_prompted: Option<ProfileId>,
@@ -290,6 +297,8 @@ pub enum Message {
     ShowSettings,
     SetTab(Tab),
     Toggle(ProfileId),
+    /// A connect (true) / disconnect (false) request finished.
+    OpDone(ProfileId, bool, Result<(), String>),
 
     ImportFile,
     ImportPaths(Vec<PathBuf>),
@@ -400,6 +409,9 @@ impl App {
             toast: None,
             focused: true,
             busy: None,
+            op: None,
+            status_pending: false,
+            status_again: false,
             installing: false,
             cred_prompted: None,
             rates: HashMap::new(),
@@ -542,7 +554,7 @@ impl App {
             Message::Hello(r) => match r {
                 Ok(Response::Hello { daemon_version, platform, capabilities, .. }) => {
                     self.daemon = Daemon::Up { version: daemon_version, platform, caps: capabilities };
-                    return Task::batch([refresh_profiles(), refresh_status(), load_settings()]);
+                    return Task::batch([refresh_profiles(), self.refresh_status(), load_settings()]);
                 }
                 Ok(other) => self.daemon = Daemon::Down(format!("unexpected reply {other:?}")),
                 Err(e) => self.daemon = Daemon::Down(e.to_string()),
@@ -562,7 +574,7 @@ impl App {
                 }
                 return match self.daemon {
                     Daemon::Up { .. } => {
-                        let mut t = vec![refresh_status()];
+                        let mut t = vec![self.refresh_status()];
                         if self.tab == Tab::Logs && self.page == Page::Tunnel {
                             t.push(load_logs(self.selected.clone()));
                         }
@@ -588,45 +600,25 @@ impl App {
                 }
                 Err(e) => return self.daemon_error(e),
             },
-            Message::Status(r) => match r {
-                Ok(list) => {
-                    let now = Instant::now();
-                    let mut open = None;
-                    self.status.clear();
-                    for s in list {
-                        // throughput (EWMA over polls)
-                        let e = self.rates.entry(s.id.clone()).or_insert((s.rx_bytes, s.tx_bytes, now, 0.0, 0.0));
-                        let dt = now.duration_since(e.2).as_secs_f64();
-                        if dt >= 0.5 {
-                            let rx = s.rx_bytes.saturating_sub(e.0) as f64 / dt;
-                            let tx = s.tx_bytes.saturating_sub(e.1) as f64 / dt;
-                            *e = (s.rx_bytes, s.tx_bytes, now, e.3 * 0.4 + rx * 0.6, e.4 * 0.4 + tx * 0.6);
-                        }
-                        if s.state == TunnelState::NeedsCredentials
-                            && self.modal.is_none()
-                            && self.cred_prompted.as_deref() != Some(&s.id)
-                        {
-                            self.cred_prompted = Some(s.id.clone());
-                            let name = self.profiles.iter().find(|p| p.id == s.id).map(|p| p.name.clone()).unwrap_or_default();
-                            self.modal = Some(Modal::Credentials { id: s.id.clone(), name, user: String::new(), pass: String::new(), save: true, error: None });
-                            if self.window.is_none() {
-                                open = Some(self.open_window());
-                            }
-                        }
-                        self.status.insert(s.id.clone(), s);
-                    }
-                    self.rates.retain(|id, _| self.status.get(id).is_some_and(|s| s.state.is_active()));
-                    if self.busy.as_ref().is_some_and(|b| {
-                        !matches!(self.state_of(b), TunnelState::Connecting | TunnelState::Disconnecting)
-                    }) {
-                        self.busy = None;
-                    }
-                    if let Some(t) = open {
-                        return t;
-                    }
+            Message::Status(r) => {
+                self.status_pending = false;
+                let again = std::mem::take(&mut self.status_again).then(|| self.refresh_status());
+                let t = self.on_status(r);
+                return match again {
+                    Some(a) => Task::batch([t, a]),
+                    None => t,
+                };
+            }
+            Message::OpDone(id, connecting, r) => {
+                if self.op.as_ref().is_some_and(|(i, c)| *i == id && *c == connecting) {
+                    self.op = None;
                 }
-                Err(e) => return self.daemon_error(e),
-            },
+                if let Err(e) = r {
+                    self.busy = None;
+                    self.toast(e, Tone::Danger);
+                }
+                return Task::batch([refresh_profiles(), self.refresh_status()]);
+            }
             Message::ProfileLoaded(r) => match r {
                 Ok(p) if self.selected.as_deref() == Some(&p.id) => {
                     let keep = self.draft.as_ref().is_some_and(|d| d.original == p && d.dirty());
@@ -655,7 +647,7 @@ impl App {
                         self.toast(e, Tone::Danger);
                     }
                 }
-                return Task::batch([refresh_profiles(), refresh_status()]);
+                return Task::batch([refresh_profiles(), self.refresh_status()]);
             }
             Message::Saved(r) => match r {
                 Ok(id) => {
@@ -684,9 +676,9 @@ impl App {
             }
             Message::Toggle(id) => {
                 let st = self.state_of(&id);
-                self.busy = Some(id.clone());
                 if st.is_active() {
-                    return Task::perform(bridge::simple(Request::Disconnect { id }), |r| Message::Done(r, ""));
+                    self.begin_op(&id, false);
+                    return Task::perform(bridge::simple(Request::Disconnect { id: id.clone() }), move |r| Message::OpDone(id, false, r));
                 }
                 // OpenVPN profile that needs credentials we don't have: ask first.
                 if let Some(d) = &self.draft
@@ -698,7 +690,8 @@ impl App {
                                 return Task::none();
                             }
                 self.cred_prompted = None;
-                return Task::perform(bridge::simple(Request::Connect { id }), |r| Message::Done(r, ""));
+                self.begin_op(&id, true);
+                return Task::perform(bridge::simple(Request::Connect { id: id.clone() }), move |r| Message::OpDone(id, true, r));
             }
 
             Message::ImportFile => {
@@ -779,7 +772,8 @@ impl App {
                             let Some(h) = rfd::AsyncFileDialog::new().set_file_name(&fname).save_file().await else {
                                 return Ok(());
                             };
-                            std::fs::write(h.path(), bytes).map_err(|e| format!("Export failed: {e}"))
+                            let path = h.path().to_path_buf();
+                            bridge::blocking(move || std::fs::write(path, bytes).map_err(|e| format!("Export failed: {e}"))).await
                         },
                         |r| Message::Done(r, "Exported"),
                     );
@@ -939,7 +933,7 @@ impl App {
 
             Message::InstallService => {
                 self.installing = true;
-                return Task::perform(async { crate::service::install() }, Message::ServiceInstalled);
+                return Task::perform(bridge::blocking(crate::service::install), Message::ServiceInstalled);
             }
             Message::ServiceInstalled(r) => {
                 self.installing = false;
@@ -955,6 +949,9 @@ impl App {
             Message::Tray(cmd) => match cmd {
                 crate::tray::Cmd::Toggle(id) => return self.update_inner(Message::Toggle(id)),
                 crate::tray::Cmd::DisconnectAll => {
+                    for st in self.status.values_mut().filter(|s| s.state.is_active()) {
+                        st.state = TunnelState::Disconnecting;
+                    }
                     return Task::perform(bridge::simple(Request::DisconnectAll), |r| Message::Done(r, ""));
                 }
                 crate::tray::Cmd::Open => return self.open_window(),
@@ -1049,7 +1046,7 @@ impl App {
             Message::Focus(f) => {
                 self.focused = f;
                 if f {
-                    return refresh_status();
+                    return self.refresh_status();
                 }
             }
             #[cfg(feature = "dev")]
@@ -1073,6 +1070,82 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// Apply a status poll.
+    fn on_status(&mut self, r: Result<Vec<TunnelStatus>, Error>) -> Task<Message> {
+        let list = match r {
+            Ok(l) => l,
+            Err(e) => return self.daemon_error(e),
+        };
+        let now = Instant::now();
+        let mut open = None;
+        self.status.clear();
+        for mut s in list {
+            // A poll the daemon answered before it handled our connect /
+            // disconnect still shows the old state: keep showing progress.
+            if let Some((id, connecting)) = &self.op
+                && *id == s.id
+            {
+                let stale = if *connecting {
+                    matches!(s.state, TunnelState::Disconnected | TunnelState::Failed)
+                } else {
+                    s.state.is_active() && s.state != TunnelState::Disconnecting
+                };
+                if stale {
+                    s.state = if *connecting { TunnelState::Connecting } else { TunnelState::Disconnecting };
+                }
+            }
+            // throughput (EWMA over polls)
+            let e = self.rates.entry(s.id.clone()).or_insert((s.rx_bytes, s.tx_bytes, now, 0.0, 0.0));
+            let dt = now.duration_since(e.2).as_secs_f64();
+            if dt >= 0.5 {
+                let rx = s.rx_bytes.saturating_sub(e.0) as f64 / dt;
+                let tx = s.tx_bytes.saturating_sub(e.1) as f64 / dt;
+                *e = (s.rx_bytes, s.tx_bytes, now, e.3 * 0.4 + rx * 0.6, e.4 * 0.4 + tx * 0.6);
+            }
+            if s.state == TunnelState::NeedsCredentials
+                && self.modal.is_none()
+                && self.cred_prompted.as_deref() != Some(&s.id)
+            {
+                self.cred_prompted = Some(s.id.clone());
+                let name = self.profiles.iter().find(|p| p.id == s.id).map(|p| p.name.clone()).unwrap_or_default();
+                self.modal = Some(Modal::Credentials { id: s.id.clone(), name, user: String::new(), pass: String::new(), save: true, error: None });
+                if self.window.is_none() {
+                    open = Some(self.open_window());
+                }
+            }
+            self.status.insert(s.id.clone(), s);
+        }
+        self.rates.retain(|id, _| self.status.get(id).is_some_and(|s| s.state.is_active()));
+        if self.busy.as_ref().is_some_and(|b| {
+            !matches!(self.state_of(b), TunnelState::Connecting | TunnelState::Disconnecting)
+        }) {
+            self.busy = None;
+        }
+        open.unwrap_or_else(Task::none)
+    }
+
+    /// Poll the daemon's status unless a poll is already in flight (then
+    /// one more follows it). Polls never pile up behind a slow daemon.
+    fn refresh_status(&mut self) -> Task<Message> {
+        if self.status_pending {
+            self.status_again = true;
+            return Task::none();
+        }
+        self.status_pending = true;
+        refresh_status()
+    }
+
+    /// Show a connect / disconnect as started right away.
+    fn begin_op(&mut self, id: &ProfileId, connecting: bool) {
+        self.busy = Some(id.clone());
+        self.op = Some((id.clone(), connecting));
+        let state = if connecting { TunnelState::Connecting } else { TunnelState::Disconnecting };
+        if let Some(st) = self.status.get_mut(id) {
+            st.state = state;
+            st.error = None;
+        }
     }
 
     fn with_draft(&mut self, f: impl FnOnce(&mut Draft)) {
@@ -1180,13 +1253,18 @@ async fn save_all(profiles: Vec<Profile>) -> Result<Vec<ProfileId>, String> {
 }
 
 async fn import_paths(paths: Vec<PathBuf>) -> Result<Vec<ProfileId>, String> {
-    let mut all = Vec::new();
-    for p in &paths {
-        let mut v = wireman_core::import::import_path(p).map_err(|e| {
-            format!("{}: {e}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
-        })?;
-        all.append(&mut v);
-    }
+    // File reads and QR-code decoding are blocking: keep them off the executor.
+    let all = bridge::blocking(move || {
+        let mut all = Vec::new();
+        for p in &paths {
+            let mut v = wireman_core::import::import_path(p).map_err(|e| {
+                format!("{}: {e}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
+            })?;
+            all.append(&mut v);
+        }
+        Ok::<_, String>(all)
+    })
+    .await?;
     save_all(all).await
 }
 

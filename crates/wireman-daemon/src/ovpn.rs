@@ -37,7 +37,9 @@ pub fn find_openvpn(admin_path: Option<&str>, check: bool) -> Option<PathBuf> {
     if let Some(p) = admin_path.filter(|p| !p.is_empty()) {
         return accept(PathBuf::from(p));
     }
-    let mut candidates: Vec<PathBuf> = crate::util::which("openvpn").into_iter().collect();
+    // The copy shipped with the app (macOS) comes first: it is the tested one.
+    let mut candidates: Vec<PathBuf> = crate::paths::bundled_openvpn().into_iter().collect();
+    candidates.extend(crate::util::which("openvpn"));
     let fixed: &[&str] = if cfg!(windows) {
         &[r"C:\Program Files\OpenVPN\bin\openvpn.exe", r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe"]
     } else {
@@ -69,8 +71,48 @@ pub fn remotes(config: &str) -> Vec<OvpnRemote> {
     wireman_core::ovpn::remotes(config)
 }
 
+/// Directives OpenVPN 2.6 rejects ("Unrecognized option") on this
+/// platform although clients like OpenVPN Connect ignore them: Windows-only
+/// ones elsewhere, and ones removed from OpenVPN. Provider profiles often
+/// carry them, so they are dropped instead of failing the connect.
+fn unsupported_directive(name: &str) -> bool {
+    const REMOVED: &[&str] = &["key-method", "ncp-disable", "no-iv", "no-replay", "tls-remote", "max-routes", "comp-noadapt"];
+    const WINDOWS_ONLY: &[&str] = &[
+        "block-outside-dns", "register-dns", "ip-win32", "windows-driver", "route-method", "tap-sleep", "dhcp-renew",
+        "dhcp-release", "dhcp-pre-release", "show-net-up", "allow-nonadmin", "show-adapters", "show-valid-subnets",
+        "win-sys",
+    ];
+    REMOVED.contains(&name) || (!cfg!(windows) && WINDOWS_ONLY.contains(&name))
+}
+
+/// Remove [`unsupported_directive`] lines; returns the text and their names.
+fn drop_unsupported(text: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len());
+    let mut dropped = Vec::new();
+    for line in text.lines() {
+        if let Some(name) = line.split_whitespace().next()
+            && unsupported_directive(name)
+        {
+            if !dropped.iter().any(|d| d == name) {
+                dropped.push(name.to_string());
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, dropped)
+}
+
 /// Sanitized config text written to disk for openvpn: the profile config
-/// plus the (separately sanitized) advanced extra directives.
+/// plus the (separately sanitized) advanced extra directives. Also returns
+/// the directives dropped as unsupported by OpenVPN 2.x on this platform.
+pub fn build_config_report(cfg: &OvpnConfig, extra: &[String], allow_scripts: bool) -> Result<(String, Vec<String>), String> {
+    let text = build_config(cfg, extra, allow_scripts)?;
+    Ok(drop_unsupported(&text))
+}
+
+/// [`build_config_report`] without the report and without dropping.
 pub fn build_config(cfg: &OvpnConfig, extra: &[String], allow_scripts: bool) -> Result<String, String> {
     let mut text = wireman_core::ovpn::sanitize(&cfg.config, allow_scripts)?;
     if !extra.is_empty() {
@@ -113,6 +155,88 @@ pub fn pin_remotes(config: &str, resolved: &std::collections::HashMap<String, Ve
         out.push('\n');
     }
     out
+}
+
+/// DNS settings for the tunnel: `dhcp-option DNS/DNS6/DOMAIN/DOMAIN-SEARCH`
+/// and OpenVPN 2.6 `dns server N address` / `dns search-domains`, from a
+/// config or a `PUSH_REPLY` (comma-separated options).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DnsOpts {
+    pub servers: Vec<std::net::IpAddr>,
+    pub search: Vec<String>,
+}
+
+impl DnsOpts {
+    fn add_option(&mut self, opt: &str) {
+        let t: Vec<&str> = opt.split_whitespace().collect();
+        let server = |s: &str| -> Option<std::net::IpAddr> {
+            // `dns server N address 10.0.0.1:53` / `[fd00::1]:53` / bare.
+            s.parse().ok().or_else(|| s.parse::<std::net::SocketAddr>().ok().map(|a| a.ip())).or_else(|| {
+                s.rsplit_once(':').and_then(|(h, _)| h.parse().ok())
+            })
+        };
+        match t.as_slice() {
+            ["dhcp-option", "DNS" | "DNS6", ip, ..] => self.push_server(server(ip)),
+            ["dhcp-option", "DOMAIN" | "DOMAIN-SEARCH" | "ADAPTER_DOMAIN_SUFFIX", d, ..] => self.push_domain(d),
+            ["dns", "server", _, "address", addrs @ ..] => {
+                for a in addrs {
+                    self.push_server(server(a));
+                }
+            }
+            ["dns", "search-domains", ds @ ..] => {
+                for d in ds {
+                    self.push_domain(d);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_server(&mut self, ip: Option<std::net::IpAddr>) {
+        if let Some(ip) = ip
+            && !self.servers.contains(&ip)
+        {
+            self.servers.push(ip);
+        }
+    }
+
+    fn push_domain(&mut self, d: &str) {
+        let d = d.trim_matches('"');
+        if crate::dns::valid_domain(d) && !self.search.iter().any(|x| x == d) {
+            self.search.push(d.to_string());
+        }
+    }
+
+    /// From config lines.
+    pub fn from_config(config: &str) -> Self {
+        let mut o = Self::default();
+        for l in config.lines() {
+            o.add_option(l.trim());
+        }
+        o
+    }
+
+    /// Merge a `PUSH_REPLY,...` message (pushed values come first).
+    pub fn merge_push(&mut self, push: &str) {
+        let mut pushed = Self::default();
+        for opt in push.split(',') {
+            pushed.add_option(opt.trim());
+        }
+        for ip in std::mem::take(&mut self.servers) {
+            pushed.push_server(Some(ip));
+        }
+        for d in std::mem::take(&mut self.search) {
+            pushed.push_domain(&d);
+        }
+        *self = pushed;
+    }
+}
+
+/// The `PUSH_REPLY,...` part of openvpn's "PUSH: Received control message" log line.
+pub fn push_reply(log_line: &str) -> Option<&str> {
+    let start = log_line.find("PUSH_REPLY,")?;
+    let rest = &log_line[start..];
+    Some(rest.trim_end().trim_end_matches('\''))
 }
 
 /// `dev` directive of the config (first token), if any.
@@ -342,6 +466,32 @@ mod tests {
         m.insert("vpn.example.org".to_string(), vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()]);
         let out = pin_remotes("client\nremote vpn.example.org 1194 udp\nremote 198.51.100.1 443\n", &m);
         assert_eq!(out, "client\nremote 192.0.2.1 1194 udp\nremote 192.0.2.2 1194 udp\nremote 198.51.100.1 443\n");
+    }
+
+    #[test]
+    fn unsupported_directives_dropped() {
+        let (out, dropped) = drop_unsupported("client\nkey-method 2\nncp-disable\nblock-outside-dns\nremote a 1\n<ca>\nMIIB\n</ca>\n");
+        assert!(!out.contains("key-method") && !out.contains("ncp-disable"));
+        assert!(out.contains("<ca>\nMIIB\n</ca>\n"));
+        assert!(dropped.contains(&"key-method".to_string()));
+        if cfg!(windows) {
+            assert!(out.contains("block-outside-dns"));
+        } else {
+            assert!(!out.contains("block-outside-dns"));
+        }
+    }
+
+    #[test]
+    fn dns_options() {
+        let mut d = DnsOpts::from_config("client\ndhcp-option DNS 192.0.2.53\n");
+        let line = "PUSH: Received control message: 'PUSH_REPLY,redirect-gateway def1,dhcp-option DNS 10.8.0.1,dhcp-option DOMAIN corp.example,route-gateway 10.8.0.1,dns server 0 address [fd00::1]:53 10.8.0.2,ifconfig 10.8.0.6 255.255.255.0'";
+        let push = push_reply(line).unwrap();
+        assert!(push.starts_with("PUSH_REPLY,") && !push.ends_with('\''));
+        d.merge_push(push);
+        let ips: Vec<String> = d.servers.iter().map(ToString::to_string).collect();
+        assert_eq!(ips, ["10.8.0.1", "fd00::1", "10.8.0.2", "192.0.2.53"]);
+        assert_eq!(d.search, ["corp.example"]);
+        assert!(push_reply("Initialization Sequence Completed").is_none());
     }
 
     #[test]

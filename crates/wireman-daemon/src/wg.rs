@@ -119,6 +119,12 @@ pub struct WgTunnel {
     pre_down: Vec<String>,
     post_down: Vec<String>,
     allow_scripts: bool,
+    /// Endpoints defguard added host routes for (macOS), removed on teardown.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    routed_endpoints: Vec<SocketAddr>,
+    /// DNS was applied through `crate::dns` (macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    own_dns: bool,
 }
 
 fn hooks(cmds: &[String], ifname: &str, stage: &str, fatal: bool) -> Result<(), String> {
@@ -230,6 +236,8 @@ pub fn bring_up(p: UpParams) -> Result<WgTunnel, String> {
         pre_down: iface.pre_down.clone(),
         post_down: iface.post_down.clone(),
         allow_scripts: p.allow_scripts,
+        routed_endpoints: Vec::new(),
+        own_dns: false,
     };
     if let Err(e) = t.configure(&p) {
         t.remove();
@@ -252,11 +260,23 @@ impl WgTunnel {
         };
         self.api.configure_interface(&conf).map_err(|e| format!("configure {}: {e}", self.ifname))?;
         if self.routes {
+            self.routed_endpoints = self.peers.iter().filter_map(|p| p.endpoint).collect();
             self.api.configure_peer_routing(&self.peers).map_err(|e| format!("routing: {e}"))?;
         }
         if !p.dns.is_empty() {
-            let search: Vec<&str> = iface.dns_search.iter().map(String::as_str).collect();
-            if let Err(e) = self.api.configure_dns(&p.dns, &search) {
+            // macOS: our own dynamic-store DNS (see dns.rs) instead of
+            // defguard's `networksetup` on every network service.
+            #[cfg(target_os = "macos")]
+            let r = {
+                self.own_dns = true;
+                crate::dns::apply(&self.ifname, &p.dns, &iface.dns_search)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let r = {
+                let search: Vec<&str> = iface.dns_search.iter().map(String::as_str).collect();
+                self.api.configure_dns(&p.dns, &search).map_err(|e| e.to_string())
+            };
+            if let Err(e) = r {
                 // Tunnel still works; report it but do not fail the connect.
                 log::warn!("DNS setup failed on {}: {e}", self.ifname);
             }
@@ -367,6 +387,27 @@ impl WgTunnel {
     }
 
     fn remove(&mut self) {
+        // macOS: defguard's `remove_interface` also resets DNS with
+        // `networksetup` on every network service (slow, and it erases DNS
+        // servers the user set by hand). Do its other steps here; the utun
+        // device itself closes when the API handle is dropped.
+        #[cfg(target_os = "macos")]
+        {
+            for ep in std::mem::take(&mut self.routed_endpoints) {
+                if let Err(e) = self.api.remove_endpoint_routing(&ep.to_string()) {
+                    log::debug!("endpoint route {ep}: {e}");
+                }
+            }
+            let sock = format!("/var/run/wireguard/{}.sock", self.ifname);
+            if let Ok(s) = std::os::unix::net::UnixStream::connect(&sock) {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            let _ = std::fs::remove_file(&sock);
+            if std::mem::take(&mut self.own_dns) {
+                crate::dns::revert(&self.ifname);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Err(e) = self.api.remove_interface() {
             log::warn!("removing {}: {e}", self.ifname);
         }

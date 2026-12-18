@@ -46,7 +46,7 @@ a newer version exists.
 
 | | |
 |---|---|
-| **Protocols** | WireGuard (Linux kernel module, Windows wireguard-nt, macOS boringtun userspace), OpenVPN 2.5+ |
+| **Protocols** | WireGuard (Linux kernel module, Windows wireguard-nt, macOS boringtun userspace), OpenVPN 2.5+ (bundled on macOS) |
 | **Import** | `.conf` (WireGuard and OpenVPN), `.ovpn` (inline or referenced certificates), wg-easy `wg0.json` backups and exports, `.zip` provider bundles, Tunnelblick `.tblk`, NetworkManager `.nmconnection`, WireGuard QR-code images, pasted text, drag and drop |
 | **Export** | Native `.conf` / `.ovpn` |
 | **Website bypass** | Per tunnel and global lists of domains, URLs, IPs or CIDRs. Domains are resolved before connecting and re-resolved on an interval. WireGuard uses `AllowedIPs` subtraction; OpenVPN uses `net_gateway` routes |
@@ -115,7 +115,8 @@ Linux build dependencies: `pkg-config libssl-dev` (the update checker uses the s
 Runtime dependencies:
 
 - `iproute2` on Linux.
-- `openvpn` for OpenVPN profiles.
+- `openvpn` for OpenVPN profiles on Linux and Windows (the macOS app ships its own; build it with
+  `packaging/macos/build-openvpn.sh` and pass it to `bundle.sh` as `OPENVPN_BIN`).
 - `nft` for the Linux kernel-module kill switch.
 
 Optional cargo features for `wireman-gui`:
@@ -238,7 +239,18 @@ wiremanctl down --all
 
 ## macOS and OpenVPN
 
-The service runs `openvpn` as root, so it refuses binaries that a normal user can modify. That includes the usual Homebrew install under `/opt/homebrew`. Use OpenVPN from a root-owned location, such as a package-installed build. Or set `"openvpn_path"` in the root-owned `daemon.json`, pointing to a binary whose file and parent directories are root-owned. WireGuard needs nothing extra.
+The macOS app ships OpenVPN 2.6 (statically linked, built by `packaging/macos/build-openvpn.sh`).
+Installing the service copies it and the service binary into the root-owned
+`/Library/PrivilegedHelperTools`, so nothing else needs to be installed; OpenVPN Connect is not needed and
+does not provide an `openvpn` binary anyway.
+
+The service runs `openvpn` as root, so it refuses binaries that a normal user can modify, such as the usual
+Homebrew install under `/opt/homebrew`. To use another build, set `"openvpn_path"` in the root-owned
+`daemon.json`, pointing to a binary whose file and parent directories are root-owned.
+
+On macOS, OpenVPN 2.x cannot set DNS without scripts, so Wireman applies the pushed (or overridden) DNS servers
+itself while the tunnel is up. Options that only OpenVPN Connect or Windows understand (`block-outside-dns`,
+`register-dns`, `key-method`, `ncp-disable`, ...) are skipped instead of failing the connect.
 
 ## License
 

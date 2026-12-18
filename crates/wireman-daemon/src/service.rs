@@ -5,8 +5,10 @@
 //!   `launchctl bootstrap system`.
 //! * Windows: SCM service `Wireman` via the `windows-service` crate.
 //!
-//! The binary is first copied to a stable location (`/usr/local/bin` or
-//! `%ProgramFiles%\Wireman`). Templates live in `/packaging`.
+//! The binary is first copied to a stable, root-owned location
+//! (`/usr/local/bin` on Linux, `/Library/PrivilegedHelperTools` on macOS,
+//! `%ProgramFiles%\Wireman`). On macOS the OpenVPN binary shipped in the app
+//! bundle is installed beside it. Templates live in `/packaging`.
 
 use std::path::{Path, PathBuf};
 
@@ -34,10 +36,16 @@ pub fn install_dir() -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
             .join("Wireman")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from(crate::paths::MACOS_HELPER_DIR)
     } else {
         PathBuf::from("/usr/local/bin")
     }
 }
+
+/// Where versions before 0.1.2 installed the macOS service binary.
+#[cfg(target_os = "macos")]
+const LEGACY_BIN: &str = "/usr/local/bin/wireman-daemon";
 
 fn installed_binary() -> PathBuf {
     install_dir().join(if cfg!(windows) { "wireman-daemon.exe" } else { "wireman-daemon" })
@@ -58,19 +66,49 @@ fn copy_self() -> Result<PathBuf, String> {
     std::fs::create_dir_all(install_dir()).map_err(|e| format!("{}: {e}", install_dir().display()))?;
     let same = std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&dest).ok();
     if !same {
-        // Copy to a temp name and rename so a running instance is not corrupted.
-        let tmp = dest.with_extension("new");
-        std::fs::copy(&exe, &tmp).map_err(|e| format!("copy to {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-        }
-        std::fs::rename(&tmp, &dest).map_err(|e| format!("install {}: {e}", dest.display()))?;
+        install_file(&exe, &dest)?;
     }
+    #[cfg(target_os = "macos")]
+    install_bundled_openvpn(&exe)?;
     #[cfg(windows)]
     copy_dir_if_exists(&exe.parent().unwrap_or(Path::new(".")).join("resources-windows"), &install_dir().join("resources-windows"));
     Ok(dest)
+}
+
+/// Copy `src` to `dest` through a temp name and rename, so a running
+/// instance is not corrupted. On Unix the result is root-owned and 0755:
+/// `std::fs::copy` clones the file on macOS, which keeps the *source*
+/// owner (the user who owns the app bundle), and root must never run a
+/// file another user can replace.
+fn install_file(src: &Path, dest: &Path) -> Result<(), String> {
+    let tmp = dest.with_extension("new");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(src, &tmp).map_err(|e| format!("copy to {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::chown(&tmp, Some(0), Some(0)).map_err(|e| format!("chown {}: {e}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| format!("install {}: {e}", dest.display()))
+}
+
+/// macOS: install the `openvpn` shipped next to the service binary in the
+/// app bundle (Contents/MacOS) as a root-owned copy the daemon will run.
+#[cfg(target_os = "macos")]
+fn install_bundled_openvpn(exe: &Path) -> Result<(), String> {
+    let Some(dest) = crate::paths::bundled_openvpn() else { return Ok(()) };
+    let src = exe.parent().unwrap_or(Path::new(".")).join("openvpn");
+    if !src.is_file() {
+        return Ok(()); // development build without a bundled copy
+    }
+    if std::fs::canonicalize(&src).ok() == std::fs::canonicalize(&dest).ok() {
+        return Ok(());
+    }
+    install_file(&src, &dest)?;
+    println!("installed {}", dest.display());
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -125,12 +163,42 @@ pub fn install() -> Result<(), String> {
     require_privileges()?;
     let bin = copy_self()?;
     let _ = run_cmd_blocking("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    if Path::new(LEGACY_BIN) != bin && std::fs::remove_file(LEGACY_BIN).is_ok() {
+        println!("removed the old service binary {LEGACY_BIN}");
+    }
     write_file(Path::new(PLIST_PATH), &PLIST.replace(TEMPLATE_BIN, &bin.display().to_string()))?;
     let _ = run_cmd_blocking("/usr/sbin/chown", &["root:wheel", PLIST_PATH]);
-    run_cmd_blocking("/bin/launchctl", &["bootstrap", "system", PLIST_PATH])?;
+    // `bootout` returns before launchd has finished unloading the old job
+    // (it waits for the running daemon to drop its tunnels); bootstrapping
+    // meanwhile fails with "5: Input/output error". Wait, then retry.
+    wait_unloaded(std::time::Duration::from_secs(20));
+    let mut attempt = 0;
+    loop {
+        match run_cmd_blocking("/bin/launchctl", &["bootstrap", "system", PLIST_PATH]) {
+            Ok(_) => break,
+            Err(e) if attempt < 5 => {
+                attempt += 1;
+                log::debug!("bootstrap attempt {attempt}: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let _ = run_cmd_blocking("/bin/launchctl", &["enable", &format!("system/{LABEL}")]);
     println!("installed {} and loaded {LABEL}", bin.display());
     Ok(())
+}
+
+/// Wait until launchd no longer knows the service (after `bootout`).
+#[cfg(target_os = "macos")]
+fn wait_unloaded(max: std::time::Duration) {
+    let end = std::time::Instant::now() + max;
+    while std::time::Instant::now() < end {
+        if run_cmd_blocking("/bin/launchctl", &["print", &format!("system/{LABEL}")]).is_err() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -139,6 +207,10 @@ pub fn uninstall() -> Result<(), String> {
     let _ = run_cmd_blocking("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
     let _ = std::fs::remove_file(PLIST_PATH);
     let _ = std::fs::remove_file(installed_binary());
+    let _ = std::fs::remove_file(LEGACY_BIN);
+    if let Some(ovpn) = crate::paths::bundled_openvpn() {
+        let _ = std::fs::remove_file(ovpn);
+    }
     println!("removed {LABEL} (profiles kept in {})", crate::paths::default_data_dir().display());
     Ok(())
 }

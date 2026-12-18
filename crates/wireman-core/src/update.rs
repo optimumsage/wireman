@@ -161,6 +161,31 @@ pub fn check() -> Result<Option<Update>, String> {
 
 /// Download an installer into `dir`, verifying its SHA-256 while streaming.
 /// `progress(done, total)` is called as data arrives (total is 0 if unknown).
+/// The verified installer is later run with administrator rights, so the
+/// download folder must belong to us alone: otherwise another local user
+/// could pre-create it (or plant a symlink) and swap the file after the
+/// hash check.
+#[cfg(unix)]
+fn private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if m.file_type().is_symlink() || !m.is_dir() {
+        return Err(format!("{} is not a plain folder", dir.display()));
+    }
+    // Our uid, without libc: the owner of a file we just created.
+    let probe = dir.join(".owner-check");
+    let _ = std::fs::remove_file(&probe);
+    let mine = std::fs::File::create_new(&probe)
+        .and_then(|f| f.metadata())
+        .map(|pm| pm.uid())
+        .map_err(|e| format!("{}: {e}", dir.display()));
+    let _ = std::fs::remove_file(&probe);
+    if mine? != m.uid() {
+        return Err(format!("{} belongs to another user", dir.display()));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 pub fn download(asset: &Asset, dir: &Path, mut progress: impl FnMut(u64, u64)) -> Result<PathBuf, String> {
     if !asset.url.starts_with(ASSET_PREFIX) {
         return Err("installer URL is outside the project's releases".into());
@@ -173,8 +198,11 @@ pub fn download(asset: &Asset, dir: &Path, mut progress: impl FnMut(u64, u64)) -
         return Err(format!("unexpected installer name {name:?}"));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    private_dir(dir)?;
     let path = dir.join(name);
     let partial = dir.join(format!("{name}.part"));
+    let _ = std::fs::remove_file(&partial);
 
     let agent = agent(Duration::from_secs(30 * 60));
     let mut res = agent.get(&asset.url).call().map_err(|e| format!("download: {e}"))?;

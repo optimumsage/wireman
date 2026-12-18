@@ -284,11 +284,19 @@ impl Firewall {
         if self.active.get(id) == Some(&spec) && self.applied {
             return Ok(());
         }
-        self.active.insert(id.to_string(), spec);
+        let previous = self.active.insert(id.to_string(), spec);
         let tunnels: Vec<FwTunnel> = self.active.values().cloned().collect();
         let r = self.apply(&tunnels).await;
         if r.is_err() {
-            self.active.remove(id);
+            // Keep tracking whatever is still applied, so `remove` can lift it.
+            match previous {
+                Some(p) => {
+                    self.active.insert(id.to_string(), p);
+                }
+                None => {
+                    self.active.remove(id);
+                }
+            }
         }
         r
     }
@@ -296,6 +304,10 @@ impl Firewall {
     /// Drop one tunnel's rules; removes everything when none are left.
     pub async fn remove(&mut self, id: &str) {
         if self.active.remove(id).is_none() {
+            // Nothing tracked, but rules may still be loaded (a failed apply).
+            if self.active.is_empty() && self.applied {
+                self.clear().await;
+            }
             return;
         }
         if self.active.is_empty() {
@@ -336,8 +348,9 @@ impl Firewall {
     }
 
     async fn apply(&mut self, tunnels: &[FwTunnel]) -> Result<(), String> {
-        platform::apply(&self.runtime_dir, tunnels).await?;
+        // Set first: a failed apply may still have loaded some rules.
         self.applied = true;
+        platform::apply(&self.runtime_dir, tunnels).await?;
         log::info!("kill switch active for {} tunnel(s)", tunnels.len());
         Ok(())
     }

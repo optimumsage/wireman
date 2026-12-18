@@ -223,6 +223,9 @@ type Stream = std::os::unix::net::UnixStream;
 type Stream = std::fs::File;
 
 /// Small blocking client; one request in flight at a time. Zero extra deps.
+/// Longest wait for one response (Unix clients).
+pub const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Client {
     reader: BufReader<Stream>,
     writer: Stream,
@@ -237,6 +240,10 @@ impl Client {
     pub fn connect_to(path: &str) -> Result<Self, ClientError> {
         #[cfg(unix)]
         let s = Stream::connect(path).map_err(ClientError::Unavailable)?;
+        // A wedged daemon must not hang the caller forever. The slowest
+        // requests (stopping tunnels) are bounded well below this.
+        #[cfg(unix)]
+        s.set_read_timeout(Some(CLIENT_TIMEOUT)).map_err(ClientError::Io)?;
         #[cfg(windows)]
         let s = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(ClientError::Unavailable)?;
         let writer = s.try_clone().map_err(ClientError::Io)?;

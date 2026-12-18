@@ -66,11 +66,21 @@ jobs:
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1; }
+      # OpenVPN (shipped in the app) builds in the background while Rust compiles.
+      - name: OpenVPN (start)
+        run: |
+          nohup sh -c 'sh packaging/macos/build-openvpn.sh universal "$RUNNER_TEMP/openvpn" > "$RUNNER_TEMP/openvpn.log" 2>&1; echo $? > "$RUNNER_TEMP/openvpn.status"' > /dev/null 2>&1 &
       - name: Rust
         run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default stable
       - run: cargo build --release --locked --workspace --target aarch64-apple-darwin
       - run: cargo build --release --locked --workspace --target x86_64-apple-darwin
-      - run: sh packaging/macos/bundle.sh dist target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release
+      - name: OpenVPN (finish)
+        run: |
+          while [ ! -f "$RUNNER_TEMP/openvpn.status" ]; do sleep 5; done
+          cat "$RUNNER_TEMP/openvpn.log"
+          [ "$(cat "$RUNNER_TEMP/openvpn.status")" = 0 ]
+          "$RUNNER_TEMP/openvpn/openvpn" --version | head -1
+      - run: OPENVPN_BIN="$RUNNER_TEMP/openvpn/openvpn" sh packaging/macos/bundle.sh dist target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release
       - uses: actions/upload-artifact@v7
         with:
           name: macos

@@ -95,7 +95,17 @@ pub fn install(u: Update, relaunch_hidden: bool) -> Task<Message> {
     Task::run(rx, |m| m)
 }
 
+/// Per-user download folder. Linux's temp dir is shared (/tmp), so use the
+/// private runtime or cache folder there; macOS and Windows temp dirs are
+/// already per user.
 fn download_dir() -> PathBuf {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(base) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    {
+        return base.join("wireman-update");
+    }
     std::env::temp_dir().join("wireman-update")
 }
 

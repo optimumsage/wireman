@@ -16,7 +16,7 @@ use wireman_core::{Bypass, ProfileOptions, WgConfig};
 /// Upper bound on resolved addresses kept per tunnel (they accumulate across
 /// refreshes so connections to previously returned CDN addresses survive).
 pub const MAX_RESOLVED: usize = 4096;
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Merge the global and per-profile bypass lists (only enabled ones).
 pub fn effective(settings: &Settings, opts: &ProfileOptions) -> Bypass {
@@ -42,22 +42,44 @@ pub fn effective(settings: &Settings, opts: &ProfileOptions) -> Bypass {
 /// Resolve every domain (A + AAAA) concurrently on the blocking pool.
 /// Failures are logged and skipped.
 pub async fn resolve_domains(domains: &[String]) -> BTreeSet<IpAddr> {
-    let mut tasks = Vec::with_capacity(domains.len());
-    for d in domains {
+    resolve_map(domains).await.into_values().flatten().collect()
+}
+
+/// Resolve names concurrently, under one deadline for the whole batch (a
+/// dead resolver must not cost RESOLVE_TIMEOUT per name). Names that fail
+/// map to an empty list.
+pub async fn resolve_map(names: &[String]) -> std::collections::HashMap<String, Vec<IpAddr>> {
+    let mut tasks = Vec::with_capacity(names.len());
+    for d in names {
         let d = d.clone();
         tasks.push(tokio::task::spawn_blocking(move || {
             let r = (d.as_str(), 0u16).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>());
             (d, r)
         }));
     }
-    let mut out = BTreeSet::new();
-    for t in tasks {
-        match tokio::time::timeout(RESOLVE_TIMEOUT, t).await {
-            Ok(Ok((_, Ok(ips)))) => out.extend(ips),
-            Ok(Ok((d, Err(e)))) => log::warn!("bypass: cannot resolve {d}: {e}"),
-            Ok(Err(e)) => log::warn!("bypass: resolver task failed: {e}"),
-            Err(_) => log::warn!("bypass: DNS resolution timed out"),
-        }
+    let deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
+    let mut out = std::collections::HashMap::new();
+    for (name, t) in names.iter().zip(tasks) {
+        let ips = match tokio::time::timeout_at(deadline, t).await {
+            Ok(Ok((_, Ok(mut ips)))) => {
+                ips.sort();
+                ips.dedup();
+                ips
+            }
+            Ok(Ok((d, Err(e)))) => {
+                log::warn!("cannot resolve {d}: {e}");
+                Vec::new()
+            }
+            Ok(Err(e)) => {
+                log::warn!("resolver task failed: {e}");
+                Vec::new()
+            }
+            Err(_) => {
+                log::warn!("resolving {name} timed out");
+                Vec::new()
+            }
+        };
+        out.insert(name.clone(), ips);
     }
     out
 }

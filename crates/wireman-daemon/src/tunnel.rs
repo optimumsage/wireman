@@ -136,6 +136,19 @@ impl TunnelCtx {
         self.firewall.lock().await.set(&self.id, spec).await
     }
 
+    fn apply_deferred(&mut self, cmds: Vec<TunnelCmd>) {
+        for cmd in cmds {
+            match cmd {
+                TunnelCmd::Credentials(c) => self.creds.merge(&c),
+                TunnelCmd::Settings { bypass, allow_lan } => {
+                    self.bypass = bypass;
+                    self.allow_lan = allow_lan;
+                }
+                TunnelCmd::Stop(_) | TunnelCmd::Refresh(_) => {}
+            }
+        }
+    }
+
     async fn fw_remove(&self) {
         if self.kill_switch {
             self.firewall.lock().await.remove(&self.id).await;
@@ -195,6 +208,46 @@ fn finish(ack: Option<oneshot::Sender<()>>) {
     }
 }
 
+/// A stop request: `Some(ack)` from Stop, `None` when the channel closed.
+type StopAck = Option<oneshot::Sender<()>>;
+
+enum Driven<T> {
+    /// The future finished; a stop may have arrived meanwhile.
+    Done(T, Option<StopAck>),
+    /// Stopped before the (cancellable) future finished; it was dropped.
+    Stopped(StopAck),
+}
+
+/// Run a connect step while still answering commands, so status polls and
+/// Disconnect never wait for slow DNS or interface setup. `cancel`: a stop
+/// drops `fut` (only safe if it holds no system state); otherwise the stop
+/// is remembered and returned with the result for the caller to undo.
+/// Credentials / settings that arrive meanwhile are returned, to be applied
+/// with [`TunnelCtx::apply_deferred`] once `fut` no longer borrows the context.
+async fn drive<T>(
+    rx: &mut mpsc::Receiver<TunnelCmd>,
+    fut: impl std::future::Future<Output = T>,
+    cancel: bool,
+) -> (Driven<T>, Vec<TunnelCmd>) {
+    tokio::pin!(fut);
+    let mut stop: Option<StopAck> = None;
+    let mut deferred = Vec::new();
+    let out = loop {
+        tokio::select! {
+            v = &mut fut => break Driven::Done(v, stop),
+            cmd = rx.recv(), if stop.is_none() => match cmd {
+                None if cancel => break Driven::Stopped(None),
+                Some(TunnelCmd::Stop(a)) if cancel => break Driven::Stopped(Some(a)),
+                None => stop = Some(None),
+                Some(TunnelCmd::Stop(a)) => stop = Some(Some(a)),
+                Some(TunnelCmd::Refresh(a)) => { let _ = a.send(()); }
+                Some(other) => deferred.push(other),
+            }
+        }
+    };
+    (out, deferred)
+}
+
 // ------------------------------------------------------------------ WireGuard
 
 struct ConnErr {
@@ -223,7 +276,28 @@ async fn run_wg(mut ctx: TunnelCtx, mut rx: mpsc::Receiver<TunnelCmd>) {
     let mut last_endpoints: Option<Vec<Option<SocketAddr>>> = None;
     loop {
         ctx.set_state(if reconnecting { TunnelState::Reconnecting } else { TunnelState::Connecting }, None);
-        match wg_connect(&ctx, last_endpoints.as_deref()).await {
+        let fallback = last_endpoints.clone();
+        // Not cancellable: once the interface exists it must be torn down
+        // properly, so a stop that arrives meanwhile is handled right after.
+        let (driven, deferred) = drive(&mut rx, wg_connect(&ctx, fallback.as_deref()), false).await;
+        ctx.apply_deferred(deferred);
+        let (result, stop) = match driven {
+            Driven::Done(r, stop) => (r, stop),
+            Driven::Stopped(ack) => (Err(ConnErr { msg: "stopped".into(), retryable: false }), Some(ack)),
+        };
+        if let Some(ack) = stop {
+            if let Ok(mut up) = result
+                && let Some(t) = up.tunnel.take()
+            {
+                let _ = tokio::task::spawn_blocking(move || t.down()).await;
+            }
+            ctx.fw_remove().await;
+            ctx.set_state(TunnelState::Disconnected, None);
+            ctx.log(log::Level::Info, "disconnected");
+            finish(ack);
+            return;
+        }
+        match result {
             Ok(mut up) => {
                 backoff = 2;
                 last_endpoints = Some(up.endpoints.clone());
@@ -256,7 +330,9 @@ async fn run_wg(mut ctx: TunnelCtx, mut rx: mpsc::Receiver<TunnelCmd>) {
             }
             Err(e) => {
                 ctx.log(log::Level::Error, format!("connect failed: {}", e.msg));
-                if ctx.auto_reconnect && e.retryable {
+                // With the kill switch, a tunnel that was up keeps trying (and
+                // keeps blocking) instead of failing open; Disconnect lifts it.
+                if (ctx.auto_reconnect && e.retryable) || (ctx.kill_switch && reconnecting) {
                     ctx.set_state(TunnelState::Reconnecting, Some(e.msg));
                     if let Some(ack) = wait_or_stop(&mut ctx, &mut rx, backoff).await {
                         ctx.fw_remove().await;
@@ -285,11 +361,13 @@ fn wg_cfg(ctx: &TunnelCtx) -> &WgConfig {
 
 async fn resolve_endpoints(cfg: &WgConfig) -> Result<Vec<Option<SocketAddr>>, String> {
     let eps: Vec<Option<String>> = cfg.peers.iter().map(|p| p.endpoint.clone()).collect();
-    tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         eps.iter().map(|e| e.as_deref().map(wg::resolve_endpoint).transpose()).collect::<Result<Vec<_>, _>>()
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    });
+    match tokio::time::timeout(bypass::RESOLVE_TIMEOUT, task).await {
+        Ok(r) => r.map_err(|e| e.to_string())?,
+        Err(_) => Err("resolving the server address timed out".into()),
+    }
 }
 
 async fn wg_connect(ctx: &TunnelCtx, fallback: Option<&[Option<SocketAddr>]>) -> Result<WgUp, ConnErr> {
@@ -346,6 +424,9 @@ async fn wg_loop(ctx: &mut TunnelCtx, rx: &mut mpsc::Receiver<TunnelCmd>, up: &m
     let mut refresh = (!ctx.bypass.domains.is_empty() && ctx.refresh_secs > 0)
         .then(|| interval(Duration::from_secs(ctx.refresh_secs.into())));
     let connected_at = now_unix();
+    // Consecutive health checks without a recent handshake (one miss can be
+    // a transient UAPI error or a rekey in progress).
+    let mut misses = 0u32;
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
@@ -375,7 +456,12 @@ async fn wg_loop(ctx: &mut TunnelCtx, rx: &mut mpsc::Receiver<TunnelCmd>, up: &m
                 if now_unix().saturating_sub(connected_at) > timeout {
                     let age = with_tunnel(up, |t| t.handshake_age()).await.flatten();
                     if age.is_none_or(|a| a > timeout) {
-                        return WgExit::Reconnect(format!("no handshake for more than {timeout}s"));
+                        misses += 1;
+                        if misses >= 2 {
+                            return WgExit::Reconnect(format!("no handshake for more than {timeout}s"));
+                        }
+                    } else {
+                        misses = 0;
                     }
                 }
             }
@@ -463,9 +549,16 @@ enum SessionEnd {
 async fn run_ovpn(mut ctx: TunnelCtx, mut rx: mpsc::Receiver<TunnelCmd>) {
     let mut backoff = 2;
     let mut ever_connected = false;
+    // Last good server addresses per name: with the kill switch up, DNS
+    // outside the tunnel is blocked during a reconnect.
+    let mut last_resolved: std::collections::HashMap<String, Vec<IpAddr>> = std::collections::HashMap::new();
     loop {
         ctx.set_state(if ever_connected { TunnelState::Reconnecting } else { TunnelState::Connecting }, None);
-        match ovpn_session(&mut ctx, &mut rx, &mut ever_connected).await {
+        let end = ovpn_session(&mut ctx, &mut rx, &mut ever_connected, &mut last_resolved).await;
+        // Pushed DNS (macOS) goes with the session.
+        let owner = ctx.ifname.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::dns::revert(&owner)).await;
+        match end {
             SessionEnd::Stopped(ack) => {
                 ctx.fw_remove().await;
                 ctx.set_state(TunnelState::Disconnected, None);
@@ -475,7 +568,9 @@ async fn run_ovpn(mut ctx: TunnelCtx, mut rx: mpsc::Receiver<TunnelCmd>) {
             }
             SessionEnd::Exited { error, retry } => {
                 ctx.log(log::Level::Error, &error);
-                if retry && ctx.auto_reconnect {
+                // With the kill switch, a tunnel that was up keeps trying (and
+                // keeps blocking) instead of failing open; Disconnect lifts it.
+                if (retry && ctx.auto_reconnect) || (ctx.kill_switch && ever_connected) {
                     ctx.set_state(TunnelState::Reconnecting, Some(error));
                     if let Some(ack) = wait_or_stop(&mut ctx, &mut rx, backoff).await {
                         ctx.fw_remove().await;
@@ -497,7 +592,10 @@ async fn run_ovpn(mut ctx: TunnelCtx, mut rx: mpsc::Receiver<TunnelCmd>) {
 /// Longest line accepted from openvpn (management or log output).
 const MAX_OVPN_LINE: usize = 64 * 1024;
 
-fn spawn_log_reader<R: AsyncRead + Unpin + Send + 'static>(r: R, logs: Arc<Mutex<Ring>>) {
+/// Last `PUSH_REPLY` openvpn logged (carries the pushed DNS servers).
+type PushSlot = Arc<Mutex<Option<String>>>;
+
+fn spawn_log_reader<R: AsyncRead + Unpin + Send + 'static>(r: R, logs: Arc<Mutex<Ring>>, push: Option<PushSlot>) {
     tokio::spawn(async move {
         let mut r = BufReader::new(r);
         let mut buf = Vec::new();
@@ -509,6 +607,12 @@ fn spawn_log_reader<R: AsyncRead + Unpin + Send + 'static>(r: R, logs: Arc<Mutex
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => "[overlong log line dropped]".into(),
                 Err(_) => return,
             };
+            if let Some(slot) = &push
+                && let Some(p) = ov::push_reply(&line)
+                && let Ok(mut g) = slot.lock()
+            {
+                *g = Some(p.to_string());
+            }
             if let Ok(mut g) = logs.lock() {
                 g.push(line);
             }
@@ -625,33 +729,62 @@ async fn ovpn_session(
     ctx: &mut TunnelCtx,
     rx: &mut mpsc::Receiver<TunnelCmd>,
     ever_connected: &mut bool,
+    last_resolved: &mut std::collections::HashMap<String, Vec<IpAddr>>,
 ) -> SessionEnd {
     let ProfileKind::OpenVpn(cfg) = &ctx.profile.kind else { unreachable!("OpenVPN task with WireGuard profile") };
     let Some(bin) = ctx.openvpn.clone() else {
-        return exited("OpenVPN is not installed (set its path in Settings)", false);
+        return exited(
+            if cfg!(target_os = "macos") {
+                "OpenVPN is not installed: reinstall the Wireman service (Settings → Service) to install the bundled copy"
+            } else if cfg!(windows) {
+                "OpenVPN is not installed: install OpenVPN 2.6 from openvpn.net"
+            } else {
+                "OpenVPN is not installed: install the openvpn package"
+            },
+            false,
+        );
     };
-    let text = match ov::build_config(cfg, &ctx.profile.options.openvpn_extra, ctx.allow_scripts) {
+    let (text, dropped) = match ov::build_config_report(cfg, &ctx.profile.options.openvpn_extra, ctx.allow_scripts) {
         Ok(t) => t,
         Err(e) => return exited(format!("invalid OpenVPN config: {e}"), false),
     };
+    if !dropped.is_empty() {
+        ctx.log(log::Level::Info, format!("ignoring directives OpenVPN 2.x does not support here: {}", dropped.join(", ")));
+    }
+    let mut dns = ov::DnsOpts::from_config(&text);
     let dev = ov::dev_type(&text)
         .filter(|d| d.starts_with("tun") && !cfg!(windows))
         .map(|_| ctx.ifname.clone());
     ctx.update(|s| s.interface.clone_from(&dev));
 
-    // Resolve server + bypass names before the tunnel changes routing.
+    // Resolve server + bypass names before the tunnel changes routing, all
+    // at once and while still answering commands (a stop cancels this).
     let hosts: Vec<String> = cfg.remotes.iter().map(|r| r.host.clone()).collect();
     let mut ep_ips: BTreeSet<IpAddr> = hosts.iter().filter_map(|h| h.parse().ok()).collect();
-    let mut pinned = std::collections::HashMap::new();
-    for name in hosts.iter().filter(|h| h.parse::<IpAddr>().is_err()) {
-        let ips = bypass::resolve_domains(std::slice::from_ref(name)).await;
+    let names: Vec<String> = hosts.iter().filter(|h| h.parse::<IpAddr>().is_err()).cloned().collect();
+    let domains = ctx.bypass.domains.clone();
+    let lookups = async { tokio::join!(bypass::resolve_map(&names), bypass::resolve_domains(&domains)) };
+    let (driven, deferred) = drive(rx, lookups, true).await;
+    ctx.apply_deferred(deferred);
+    let (mut pinned, resolved) = match driven {
+        Driven::Done(v, _) => v,
+        Driven::Stopped(ack) => return SessionEnd::Stopped(ack),
+    };
+    for (name, ips) in pinned.iter_mut() {
+        if ips.is_empty()
+            && let Some(prev) = last_resolved.get(name)
+        {
+            ctx.log(log::Level::Warn, format!("cannot resolve {name}; reusing its previous addresses"));
+            ips.clone_from(prev);
+        } else if !ips.is_empty() {
+            last_resolved.insert(name.clone(), ips.clone());
+        }
         ep_ips.extend(ips.iter().copied());
-        pinned.insert(name.clone(), ips.into_iter().collect::<Vec<_>>());
     }
-    // The kill switch blocks openvpn's own DNS lookups: dial the
-    // addresses we just resolved instead.
-    let text = if ctx.kill_switch { ov::pin_remotes(&text, &pinned) } else { text };
-    let resolved = bypass::resolve_domains(&ctx.bypass.domains).await;
+    // The kill switch blocks openvpn's own DNS lookups, and on macOS the
+    // system resolver points into the tunnel once connected (so a reconnect
+    // could not look the server up): dial the addresses resolved here.
+    let text = if ctx.kill_switch || cfg!(target_os = "macos") { ov::pin_remotes(&text, &pinned) } else { text };
     let nets = bypass::bypass_nets(&ctx.bypass.networks, &resolved);
     let route_args = bypass::ovpn_route_args(&nets, ctx.allow_lan);
     ctx.update(|s| s.bypass_routes = route_args.len() / 4);
@@ -671,7 +804,7 @@ async fn ovpn_session(
     if let Err(e) = write_atomic(&conf_path, text.as_bytes()) {
         return exited(format!("cannot write config: {e}"), false);
     }
-    let end = ovpn_run_process(ctx, rx, ever_connected, &bin, &conf_path, &pid_path, dev.as_deref(), &route_args).await;
+    let end = ovpn_run_process(ctx, rx, ever_connected, &bin, &conf_path, &pid_path, dev.as_deref(), &route_args, &mut dns).await;
     let _ = std::fs::remove_file(&conf_path);
     let _ = std::fs::remove_file(&pid_path);
     end
@@ -687,6 +820,7 @@ async fn ovpn_run_process(
     pid_path: &std::path::Path,
     dev: Option<&str>,
     route_args: &[String],
+    dns: &mut ov::DnsOpts,
 ) -> SessionEnd {
     let listener = match MgmtListener::bind(&ctx.runtime_dir, &ctx.id) {
         Ok(l) => l,
@@ -708,11 +842,12 @@ async fn ovpn_run_process(
     if let Some(pid) = child.id() {
         let _ = write_atomic(pid_path, pid.to_string().as_bytes());
     }
+    let push: PushSlot = Arc::new(Mutex::new(None));
     if let Some(o) = child.stdout.take() {
-        spawn_log_reader(o, ctx.logs.clone());
+        spawn_log_reader(o, ctx.logs.clone(), Some(push.clone()));
     }
     if let Some(e) = child.stderr.take() {
-        spawn_log_reader(e, ctx.logs.clone());
+        spawn_log_reader(e, ctx.logs.clone(), None);
     }
     ctx.log(log::Level::Info, format!("started openvpn (pid {:?})", child.id()));
 
@@ -781,6 +916,7 @@ async fn ovpn_run_process(
                                 *ever_connected = true;
                                 auth_failed = false;
                                 ctx.log(log::Level::Info, "connected");
+                                ovpn_apply_dns(ctx, dns, &push).await;
                             }
                             ctx.update(|s| {
                                 s.state = st;
@@ -909,8 +1045,72 @@ async fn ovpn_windows_adapter(ctx: &mut TunnelCtx, local_ip: Option<&str>) -> Re
     Ok(())
 }
 
+/// Once connected: keep the tunnel's DNS servers inside the tunnel, then
+/// (macOS) apply them. openvpn 2.x cannot set DNS itself without scripts,
+/// so the DNS override, else the pushed / configured servers, are applied
+/// for the session. (Windows openvpn sets adapter DNS itself; Linux has no
+/// resolver backend here.)
+async fn ovpn_apply_dns(ctx: &TunnelCtx, dns: &mut ov::DnsOpts, push: &PushSlot) {
+    if let Some(p) = push.lock().ok().and_then(|g| g.clone()) {
+        dns.merge_push(&p);
+    }
+    let servers = ctx.profile.options.dns_override.clone().unwrap_or_else(|| dns.servers.clone());
+    ovpn_dns_routes(ctx, &servers).await;
+    if !cfg!(target_os = "macos") || servers.is_empty() {
+        return;
+    }
+    let (owner, search) = (ctx.ifname.clone(), dns.search.clone());
+    let shown = servers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    match tokio::task::spawn_blocking(move || crate::dns::apply(&owner, &servers, &search)).await {
+        Ok(Ok(())) => ctx.log(log::Level::Info, format!("DNS servers: {shown}")),
+        Ok(Err(e)) => ctx.log(log::Level::Warn, format!("DNS setup failed: {e}")),
+        Err(e) => ctx.log(log::Level::Warn, format!("DNS setup failed: {e}")),
+    }
+}
+
+/// With "Allow LAN access" every private range is routed outside the tunnel
+/// (`bypass::ovpn_route_args`), which also sends the tunnel's own DNS
+/// servers (VPNs commonly use 10.x / 172.16.x) to the local network, where
+/// they do not answer. WireGuard keeps them inside (`bypass::lan_exclusions`);
+/// OpenVPN's are only known once connected, so route each one through the
+/// tunnel now. The routes go away with the tunnel interface.
+async fn ovpn_dns_routes(ctx: &TunnelCtx, servers: &[IpAddr]) {
+    if !ctx.allow_lan || cfg!(windows) || servers.is_empty() {
+        return;
+    }
+    let Some(dev) = ctx.status.lock().ok().and_then(|s| s.interface.clone()) else { return };
+    let lan = wireman_core::cidr::lan_networks();
+    for ip in servers.iter().filter(|ip| lan.iter().any(|n| n.contains(*ip))) {
+        let ip_s = ip.to_string();
+        #[cfg(target_os = "macos")]
+        let r = {
+            let fam = if ip.is_ipv4() { "-inet" } else { "-inet6" };
+            let add = ["-q", "-n", "add", fam, "-host", ip_s.as_str(), "-interface", dev.as_str()];
+            match crate::util::run_cmd("/sbin/route", &add, None).await {
+                Ok(o) => Ok(o),
+                Err(_) => {
+                    // A host route cloned from the LAN route may already exist.
+                    let _ = crate::util::run_cmd("/sbin/route", &["-q", "-n", "delete", fam, "-host", &ip_s], None).await;
+                    crate::util::run_cmd("/sbin/route", &add, None).await
+                }
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let r = {
+            let host = format!("{ip_s}/{}", if ip.is_ipv4() { 32 } else { 128 });
+            let fam = if ip.is_ipv4() { "-4" } else { "-6" };
+            crate::util::run_cmd("ip", &[fam, "route", "replace", &host, "dev", &dev], None).await
+        };
+        match r {
+            Ok(_) => ctx.log(log::Level::Info, format!("DNS server {ip_s} kept inside the tunnel (LAN access is on)")),
+            Err(e) => ctx.log(log::Level::Warn, format!("cannot route DNS server {ip_s} through the tunnel: {e}")),
+        }
+    }
+}
+
 /// Send credentials for a `>PASSWORD:Need '<kind>'` request. False if we
-/// do not have them.
+/// do not have them (or they do not fit: VPN credentials are only given to
+/// `Auth`, never to e.g. an HTTP proxy prompt).
 async fn answer_password(wr: &mut MgmtWrite, kind: &str, c: &Creds) -> bool {
     let kq = ov::mgmt_quote(kind);
     let msg = if kind == "Private Key" {
@@ -918,11 +1118,13 @@ async fn answer_password(wr: &mut MgmtWrite, kind: &str, c: &Creds) -> bool {
             Some(p) => format!("password {kq} {}\n", ov::mgmt_quote(p)),
             None => return false,
         }
-    } else {
+    } else if kind == "Auth" {
         match (&c.username, &c.password) {
             (Some(u), Some(p)) => format!("username {kq} {}\npassword {kq} {}\n", ov::mgmt_quote(u), ov::mgmt_quote(p)),
             _ => return false,
         }
+    } else {
+        return false;
     };
     wr.write_all(msg.as_bytes()).await.is_ok()
 }

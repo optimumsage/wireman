@@ -64,6 +64,16 @@ pub fn default_runtime_dir() -> PathBuf {
     }
 }
 
+/// macOS: root-owned folder for the service binary and the OpenVPN copy
+/// shipped with the app (`/usr/local/bin` can be user-owned there, e.g.
+/// with Homebrew on Intel Macs, and root must not run user-replaceable files).
+pub const MACOS_HELPER_DIR: &str = "/Library/PrivilegedHelperTools";
+
+/// The OpenVPN binary `wireman-daemon install` copies from the app bundle.
+pub fn bundled_openvpn() -> Option<PathBuf> {
+    cfg!(target_os = "macos").then(|| Path::new(MACOS_HELPER_DIR).join("wireman-openvpn"))
+}
+
 pub fn default_admin_config() -> PathBuf {
     if cfg!(target_os = "linux") {
         PathBuf::from("/etc/wireman/daemon.json")

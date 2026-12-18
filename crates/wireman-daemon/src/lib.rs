@@ -5,6 +5,7 @@
 
 pub mod bypass;
 pub mod daemon;
+pub mod dns;
 pub mod firewall;
 pub mod ipc;
 pub mod logger;
